@@ -6,6 +6,8 @@ import math
 import random
 
 from config import ROOM_WIDTH, ROOM_HEIGHT, CAMERA_WIDTH, CAMERA_HEIGHT
+from config import WORLD_WIDTH, WORLD_HEIGHT, COSMIC_ZOOM
+from config import FUEL_LEAK_WARN_INTERVAL
 from config import PLANET_ROOM_WIDTH, PLANET_ROOM_HEIGHT
 from game_objects.static_ship import StaticShip
 from sprites import get_backgrounds, get_ship_sprites, get_asteroid_sprites, get_warden_sprites, get_explosion_sprites, get_player_destroyed_sprite, get_drone_sprite, get_scan_sprites
@@ -27,6 +29,7 @@ from game_objects.amoeba import SpaceAmoeba
 from game_objects.debris import ShipDebris
 from sprites import get_destroyer_debris_sprites, get_scout_debris_sprites
 from ui_config import HUD_NEON, HUD_GLOW, HUD_TEXT, HUD_BG_ALPHA, HUD_BORDER_WIDTH, HUD_GAP, HUD_NOISE_INTENSITY, HUD_NOISE_LINE_ALPHA, HUD_GLOW_OVERLAY_ALPHA
+from ship_overview import ShipOverviewMenu
 
 
 from game_objects.bullet import Bullet
@@ -74,6 +77,18 @@ def main():
         print(f"[SUCCESS] Спрайт корабля загружен: {wreck_path}")
     except FileNotFoundError:
         print(f"[ERROR] Не удалось найти спрайт корабля по пути: {wreck_path}")
+
+    # Спрайт целого корабля из наброска — используется как схема обломка после сканирования.
+    hull_sprite_path = "class_ships_3/dest_mod01_s128_anim00.png"
+    wreck_schema_sprite = None
+    if os.path.exists(hull_sprite_path):
+        try:
+            wreck_schema_sprite = pygame.image.load(hull_sprite_path).convert_alpha()
+            print(f"[SUCCESS] Спрайт схемы обломка загружен: {hull_sprite_path}")
+        except Exception as e:
+            print(f"[ERROR] Не удалось загрузить схему обломка: {e}")
+    else:
+        print(f"[WARN] Спрайт схемы обломка не найден: {hull_sprite_path}")
 
     planet_path = "assets/planets/habitable/planet_lariona_512px.png"
     planet_sprite = None
@@ -151,7 +166,9 @@ def main():
 
 
     generator = WorldGenerator()
-    camera = pygame.Rect(0, 0, CAMERA_WIDTH, CAMERA_HEIGHT)
+    camera = pygame.Rect(0, 0, WORLD_WIDTH, WORLD_HEIGHT)
+    # Буфер для зум-out: игровая сцена космоса рисуется сюда, затем сжимается в окно
+    world_surf = pygame.Surface((WORLD_WIDTH, WORLD_HEIGHT))
     fire_rocket = False
     rockets = []
     debris_list = []
@@ -203,6 +220,141 @@ def main():
     storage_switch_rect = pygame.Rect(0, 0, 0, 0)
     storage_repair_switch_rect = pygame.Rect(0, 0, 0, 0)
     pilot_button_rect = pygame.Rect(0, 0, 0, 0)
+
+    # --- МЕНЮ ДИАГНОСТИКИ/РЕМОНТА КОРАБЛЯ (предистория) ---
+    ship_menu = ShipOverviewMenu()
+    # --- СХЕМА ОБЛОМКА: отдельный экземпляр меню со схемой осколка (после сканирования) ---
+    wreck_ship_menu = ShipOverviewMenu()
+
+    # При ремонте модуля обломка вылетает дрон-ремонтник с лучами-сваркой.
+    def _launch_wreck_repair_drone(module_key, repair_percent):
+        wreck = wreck_ship_menu.owner
+        if wreck is None:
+            return
+        # Не запускаем, если модуль уже полностью исправен
+        cur = wreck.modules.get(module_key, 0)
+        if cur >= 100:
+            return
+        # Если уже активен другой дрон — игнорируем, чтобы не плодить
+        for rd in repair_drones:
+            if rd.target_ship is wreck and rd.state != "DONE" and rd.state != "RETURNING":
+                print("[WARNING] Дрон-ремонтник уже занят на этом обломке!")
+                return
+        try:
+            new_drone = RepairDrone(
+                player.x,
+                player.y,
+                wreck,
+                module_key,
+                drone_sprite,
+                return_target=player,
+                repair_amount=repair_percent
+            )
+            repair_drones.append(new_drone)
+            print(f"[DRONE] Дрон-ремонтник вылетел чинить '{module_key}' (+{repair_percent}%)")
+        except Exception as e:
+            print(f"[ERROR] Ошибка создания дрона-ремонтника: {e}")
+
+    wreck_ship_menu.on_repaired = _launch_wreck_repair_drone
+
+    # --- СОХРАНЕНИЕ ПРОГРЕССА ---
+    save_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "savegame.json")
+
+    def save_game():
+        """Сохраняет прогресс игрока в JSON-файл с отметкой времени."""
+        import json, time, datetime
+        data = {
+            "x": player.x,
+            "y": player.y,
+            "angle": player.angle,
+            "hp": player.hp,
+            "max_hp": player.max_hp,
+            "energy": player.energy,
+            "max_energy": player.max_energy,
+            "fuel": player.fuel,
+            "max_fuel": player.max_fuel,
+            "resources": dict(player.inventory),
+            "modules": dict(player.modules),
+            "save_time": time.time(),
+            "save_date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        try:
+            with open(save_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            print(f"[SAVE] Прогресс сохранён в {save_path}")
+        except Exception as e:
+            print(f"[ERROR] Не удалось сохранить прогресс: {e}")
+
+    def load_game(path=None):
+        """Загружает прогресс игрока из JSON-файла. Возвращает True при успехе.
+
+        path — путь к конкретному сейву (выбранному в меню загрузки);
+        если не указан — используется стандартный save_path.
+        """
+        import json
+        src = path or save_path
+        if not os.path.exists(src):
+            print("[LOAD] Файл сохранения не найден")
+            return False
+        try:
+            with open(src, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            player.x = data.get("x", player.x)
+            player.y = data.get("y", player.y)
+            player.angle = data.get("angle", player.angle)
+            player.hp = data.get("hp", player.hp)
+            player.max_hp = data.get("max_hp", player.max_hp)
+            player.energy = data.get("energy", player.energy)
+            player.max_energy = data.get("max_energy", player.max_energy)
+            player.fuel = data.get("fuel", player.fuel)
+            player.max_fuel = data.get("max_fuel", player.max_fuel)
+            res = data.get("resources", {})
+            for k in player.inventory:
+                if k in res:
+                    player.inventory[k] = res[k]
+            mods = data.get("modules", {})
+            for k in player.modules:
+                if k in mods:
+                    player.modules[k] = mods[k]
+            if "radar" in mods:
+                player.modules["radar"] = mods["radar"]
+                player.modules["cargo"] = mods.get("cargo", player.modules["cargo"])
+            player._update_rect()
+            print(f"[LOAD] Прогресс загружен: pos=({player.x},{player.y})")
+            return True
+        except Exception as e:
+            print(f"[ERROR] Не удалось загрузить прогресс: {e}")
+            return False
+
+    # При ремонте модуля корабля игрока тоже вылетает дрон-ремонтник.
+    def _launch_player_repair_drone(module_key, repair_percent):
+        if player.modules.get(module_key, 0) >= 100:
+            return
+        # Если активен дрон на игроке — пропускаем (не плодим)
+        for rd in repair_drones:
+            if rd.target_ship is player and rd.state != "DONE" and rd.state != "RETURNING":
+                print("[WARNING] Дрон-ремонтник уже занят на корабле игрока!")
+                return
+        try:
+            new_drone = RepairDrone(
+                player.x,
+                player.y,
+                player,
+                module_key,
+                drone_sprite,
+                return_target=player,
+                repair_amount=repair_percent,
+                speed_mult=2.0  # ремонт корабля игрока в 2 раза быстрее
+            )
+            repair_drones.append(new_drone)
+            print(f"[DRONE] Дрон-ремонтник вылетел чинить корабль игрока '{module_key}' (+{repair_percent}%)")
+        except Exception as e:
+            print(f"[ERROR] Ошибка создания дрона-ремонтника (игрок): {e}")
+
+    ship_menu.on_repaired = _launch_player_repair_drone
+    # --- ПРЕДУПРЕЖДЕНИЕ ОБ УТЕЧКЕ ТОПЛИВА ---
+    leak_warn_timer = 0.0                 # накопитель времени с прошлого показа таблички
+    leak_warn_cooldown_remaining = 0.0    # оставшееся время «молчания» таблички (60 сек)
 
     btn_w, btn_h = 240, 36
     cx_ui = CAMERA_WIDTH // 2
@@ -388,10 +540,15 @@ def main():
         wreck_sy = int(wreck.y - camera.y)
 
         # Размеры полосы
-        bar_w = wreck.sprite.get_width()  # Ширина = ширина спрайта корабля
+        # Целью дрона может быть и игрок (спрайт original_image), поэтому берём
+        # спрайт через getattr, а при его отсутствии используем размер 32.
+        target_sprite = getattr(wreck, 'sprite', None) or getattr(wreck, 'original_image', None)
+        if target_sprite is None:
+            return
+        bar_w = target_sprite.get_width()  # Ширина = ширина спрайта корабля
         bar_h = 6
         bar_x = wreck_sx - bar_w // 2
-        bar_y = wreck_sy - wreck.sprite.get_height() // 2 - 20  # Над кораблём
+        bar_y = wreck_sy - target_sprite.get_height() // 2 - 20  # Над кораблём
 
         # Фон полосы (тёмный)
         bg_surf = pygame.Surface((bar_w, bar_h), pygame.SRCALPHA)
@@ -485,7 +642,15 @@ def main():
         return repair_rect
 
     def draw_minimap(screen, player, current_sector, debris_list, camera, time_offset):
-        """Рисует мини-карту текущей комнаты в правом верхнем углу."""
+        """Рисует мини-карту текущей комнаты в правом верхнем углу.
+
+        Радар управляет видимостью объектов:
+         - статичные (астероиды, станция, планета, обломки) — всегда на карте;
+         - подвижные (амёбы, корабли) — видны только при прямой видимости
+           (в пределах камеры) и ещё 5 секунд после того, как пропали из виду;
+         - при исправном радаре клавиша R запускает круговое сканирование,
+           которое на время показывает все объекты комнаты.
+        """
         if player.on_planet_surface or current_sector is None:
             return
 
@@ -514,10 +679,66 @@ def main():
         def to_mm(wx, wy):
             return int((wx - room_ox) * scale), int((wy - room_oy) * scale)
 
+        # --- ВИДИМОСТЬ ОБЪЕКТОВ (радар) ---
+        now = pygame.time.get_ticks() / 1000.0
+        radar_ok = getattr(player, 'modules', {}).get('radar', 0) >= 100
+
+        def directly_visible(obj):
+            """Объект прямо виден, если попадает в область камеры (что на экране)."""
+            x0, y0 = camera.x, camera.y
+            x1, y1 = camera.x + WORLD_WIDTH, camera.y + WORLD_HEIGHT
+            return (x0 <= obj.x <= x1) and (y0 <= obj.y <= y1)
+
+        def is_mobile(obj):
+            return isinstance(obj, (ScoutShip, DestroyerShip, SpaceAmoeba))
+
+        def object_visible_now(obj):
+            """Решает, показывать ли подвижный объект на карте."""
+            visible = directly_visible(obj)
+            oid = id(obj)
+            if visible:
+                radar_last_seen[oid] = now
+                return True
+            last = radar_last_seen.get(oid, None)
+            if last is not None and (now - last) < 5.0:
+                return True  # пропал из виду меньше 5 сек назад — ещё виден
+            return False
+
+        def scan_covers(obj):
+            """True, если объект попадает под текущую волну сканирования.
+
+            Помимо покрытия волной, объект заносится в radar_last_seen,
+            чтобы после прохода волны он оставался на карте ещё 5 секунд
+            (радар «запоминает» его) и не исчезал мгновенно.
+            """
+            if not radar_scan_active:
+                return False
+            if object_visible_now(obj):
+                return True
+            dist = math.hypot(obj.x - player.x, obj.y - player.y)
+            if dist <= radar_scan_radius:
+                radar_last_seen[id(obj)] = now
+                return True
+            return False
+
+        # Объекты попадают на карту, если: статик — всегда;
+        # подвижный — при прямой видимости/сканировании и не «забыт» радаром.
+        def should_show(obj):
+            if is_mobile(obj):
+                if not radar_ok and radar_scan_active:
+                    # радар сломан — сканирование не работает, только прямой обзор
+                    return object_visible_now(obj)
+                if radar_ok and radar_scan_active:
+                    return scan_covers(obj) or object_visible_now(obj)
+                return object_visible_now(obj)
+            return True  # статичные объекты всегда на карте
+
         # Астероиды
         if current_sector.asteroids:
             for ast in current_sector.asteroids:
                 if getattr(ast, 'marked_for_removal', False):
+                    continue
+                if not should_show(ast):
                     continue
                 mx, my = to_mm(ast.x, ast.y)
                 if 0 <= mx < mm_size and 0 <= my < mm_size:
@@ -530,6 +751,8 @@ def main():
 
         # Объекты сектора
         for obj in current_sector.objects:
+            if not should_show(obj):
+                continue
             mx, my = to_mm(obj.x, obj.y)
             if not (0 <= mx < mm_size and 0 <= my < mm_size):
                 continue
@@ -552,15 +775,28 @@ def main():
         for debris in debris_list:
             if getattr(debris, 'marked_for_removal', False):
                 continue
+            if not should_show(debris):
+                continue
             mx, my = to_mm(debris.x, debris.y)
             if 0 <= mx < mm_size and 0 <= my < mm_size:
                 pygame.draw.circle(mm_surf, (120, 100, 80), (mx, my), 2)
 
-        # Прямоугольник обзора камеры
+        # --- ВОЛНА СКАНИРОВАНИЯ (при исправном радаре и нажатой R) ---
+        if radar_scan_active and radar_ok:
+            px, py = to_mm(player.x, player.y)
+            scan_r_mm = radar_scan_radius * scale
+            scan_r_mm = max(scan_r_mm, 4)
+            pygame.draw.circle(mm_surf, (0, 255, 180, 160), (px, py),
+                               int(scan_r_mm), 1)
+            # внешняя рамка волны
+            pygame.draw.circle(mm_surf, (0, 255, 180, 80), (px, py),
+                               int(scan_r_mm) + 2, 1)
+
+        # Прямоугольник обзора камеры (камера охватывает WORLD=CAMERA*COSMIC_ZOOM)
         cam_x = (camera.x - room_ox) * scale
         cam_y = (camera.y - room_oy) * scale
-        cam_w = CAMERA_WIDTH * scale
-        cam_h = CAMERA_HEIGHT * scale
+        cam_w = WORLD_WIDTH * scale
+        cam_h = WORLD_HEIGHT * scale
         pygame.draw.rect(mm_surf, (255, 255, 255, 80),
                          (int(cam_x), int(cam_y), int(cam_w), int(cam_h)), 1)
 
@@ -591,11 +827,171 @@ def main():
     game_over_state = 0          # 0 = игра, 1 = ждём 3 секунды, 2 = экран «игра окончена»
     game_over_start_time = 0    # время начала отсчёта
     screen_dim_alpha = 0         # прозрачность затемнения
+    menu_dim_alpha = 0.0         # плавное затемнение фона при открытом меню (ремонт/диагностика)
 
+# --- РАДАР: состояние видимости объектов на мини-карте ---
+    radar_last_seen = {}       # id(объект) -> время (сек), когда объект был прямо виден
+    radar_scan_active = False  # идёт ли круговое сканирование (по клавише R)
+    radar_scan_start = 0.0     # время начала сканирования (сек)
+    radar_scan_radius = 0.0    # текущий радиус волны сканирования (в мировых px)
+    radar_scan_max = math.hypot(ROOM_WIDTH, ROOM_HEIGHT) / 2  # максимальный радиус — покрывает всю комнату
+
+# --- ОПАСНЫЙ СЕКТОР: меню ремонта/диагностики недоступно, если рядом враги или амёбы ---
+    def sector_is_dangerous():
+        """True, если в текущем секторе рядом с игроком есть враги (корабли, страж) или амёбы."""
+        if sector is None:
+            return False
+        for obj in sector.objects or []:
+            if isinstance(obj, (ScoutShip, DestroyerShip)) and not getattr(obj, 'is_destroyed', False):
+                if math.hypot(obj.x - player.x, obj.y - player.y) <= 600:
+                    return True
+            if isinstance(obj, SpaceAmoeba) and not getattr(obj, 'is_destroyed', False):
+                if math.hypot(obj.x - player.x, obj.y - player.y) <= 600:
+                    return True
+        # Орбитальный страж (живёт в отдельном списке)
+        for w in warden_list or []:
+            if not getattr(w, 'is_destroyed', False):
+                if math.hypot(w.x - player.x, w.y - player.y) <= 600:
+                    return True
+        return False
+
+    # --- СТАРТОВОЕ МЕНЮ: "НОВАЯ ИГРА" / "ЗАГРУЗИТЬ" ---
+    def show_start_menu():
+        """Показывает стартовый экран. Возвращает выбранный режим.
+
+        "НОВАЯ ИГРА" — сразу новая игра.
+        "ЗАГРУЗИТЬ" — открывает окно со списком сейвов (дата/время),
+        клик по записи возвращает режим загрузки данной записи.
+        Возвращает кортеж (режим, путь_к_сейву): ("new", None) или ("load", path).
+        """
+        import json, time  # noqa
+        menu_running = True
+        show_load = False          # открыт ли список сохранений
+        save_rects = []            # список (rect, path) для кликов
+        back_rect = pygame.Rect(0, 0, 260, 44)
+        new_rect = pygame.Rect(0, 0, 260, 44)
+        load_rect = pygame.Rect(0, 0, 260, 44)
+
+        def list_saves():
+            """Возвращает список (путь, дата_строкой) существующих сейвов, новые первыми."""
+            saves = []
+            if os.path.exists(save_path):
+                try:
+                    with open(save_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    date = data.get("save_date", data.get("save_date", "неизвестно"))
+                    saves.append((save_path, date))
+                except Exception:
+                    saves.append((save_path, "повреждён"))
+            # Сортируем по времени (если известно) — новые сверху
+            try:
+                saves.sort(key=lambda s: os.path.getmtime(s[0]), reverse=True)
+            except Exception:
+                pass
+            return saves
+
+        while menu_running:
+            for ev in pygame.event.get():
+                if ev.type == pygame.QUIT:
+                    pygame.quit()
+                    sys.exit()
+                if ev.type == pygame.KEYDOWN and ev.key == pygame.K_ESCAPE:
+                    if show_load:
+                        show_load = False  # вернуться из списка сейвов
+                    else:
+                        pygame.quit()
+                        sys.exit()
+                if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+                    if show_load:
+                        # Клик по записи сейва -> загрузить
+                        for rect, path in save_rects:
+                            if rect.collidepoint(ev.pos):
+                                return ("load", path)
+                        # Кнопка "НАЗАД"
+                        if back_rect.collidepoint(ev.pos):
+                            show_load = False
+                        continue
+                    if new_rect.collidepoint(ev.pos):
+                        return ("new", None)
+                    if load_rect.collidepoint(ev.pos):
+                        save_rects = []
+                        saves = list_saves()
+                        if not saves:
+                            return ("new", None)
+                        show_load = True
+
+            # --- ФОН (звёзды) ---
+            screen.fill((0, 0, 12))
+            if backgrounds and "stars" in backgrounds:
+                stars = backgrounds["stars"]
+                w, h = stars.get_size()
+                for x in range(0, CAMERA_WIDTH, w):
+                    for y in range(0, CAMERA_HEIGHT, h):
+                        screen.blit(stars, (x, y))
+
+            if not show_load:
+                # --- ГЛАВНОЕ МЕНЮ ---
+                title_font = pygame.font.SysFont("consolas", 42, bold=True)
+                title = title_font.render("STELLAR HORIZONS", True, HUD_NEON[:3])
+                screen.blit(title, (CAMERA_WIDTH // 2 - title.get_width() // 2, 120))
+
+                sub_font = pygame.font.SysFont("consolas", 18, bold=True)
+                sub = sub_font.render("Астероидный пояс", True, (180, 220, 255))
+                screen.blit(sub, (CAMERA_WIDTH // 2 - sub.get_width() // 2, 170))
+
+                h_time2 = pygame.time.get_ticks() / 1000.0
+                new_rect = pygame.Rect(CAMERA_WIDTH // 2 - 130, 320, 260, 44)
+                draw_hologram_button(screen, "НОВАЯ ИГРА", new_rect.x, new_rect.y,
+                                     new_rect.w, new_rect.h, h_time2)
+                load_rect = pygame.Rect(CAMERA_WIDTH // 2 - 130, 380, 260, 44)
+                has_save = float(os.path.getmtime(save_path)) > 0 if os.path.exists(save_path) else False
+                if os.path.exists(save_path):
+                    draw_hologram_button(screen, "ЗАГРУЗИТЬ", load_rect.x, load_rect.y,
+                                         load_rect.w, load_rect.h, h_time2)
+                else:
+                    draw_hologram_button(screen, "ЗАГРУЗИТЬ (нет сейва)", load_rect.x, load_rect.y,
+                                         load_rect.w, load_rect.h, h_time2)
+
+                hint_font = pygame.font.SysFont("consolas", 14, bold=True)
+                hint = hint_font.render("Выберите действие мышью", True, (140, 140, 140))
+                screen.blit(hint, (CAMERA_WIDTH // 2 - hint.get_width() // 2, 450))
+            else:
+                # --- ОКНО ЗАГРУЗКИ: список сохранений ---
+                win_font = pygame.font.SysFont("consolas", 20, bold=True)
+                win_title = win_font.render("ВЫБЕРИТЕ СОХРАНЕНИЕ", True, HUD_NEON[:3])
+                screen.blit(win_title, (CAMERA_WIDTH // 2 - win_title.get_width() // 2, 150))
+
+                saves = list_saves()
+                save_rects = []
+                row_h = 44
+                row_gap = 10
+                start_y = 220
+                for idx, (path, date) in enumerate(saves):
+                    rect = pygame.Rect(CAMERA_WIDTH // 2 - 200, start_y + idx * (row_h + row_gap), 400, row_h)
+                    save_rects.append((rect, path))
+                    # Дата сохранения
+                    entry_text = date if date != "неизвестно" else time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))
+                    draw_hologram_button(screen, entry_text, rect.x, rect.y, rect.w, rect.h,
+                                         pygame.time.get_ticks() / 1000.0)
+
+                back_rect = pygame.Rect(CAMERA_WIDTH // 2 - 120, start_y + len(saves) * (row_h + row_gap) + 10, 240, 40)
+                draw_hologram_button(screen, "НАЗАД", back_rect.x, back_rect.y,
+                                     back_rect.w, back_rect.h, pygame.time.get_ticks() / 1000.0)
+
+            pygame.display.flip()
+            clock.tick(60)
+
+    # Показываем стартовое меню и применяем выбор.
+    # show_start_menu возвращает ("new", None) или ("load", путь_к_сейву).
+    chosen, chosen_save_path = show_start_menu()
+    if chosen == "load":
+        if not load_game(chosen_save_path):
+            print("[START] Сейв не найден — начинаем новую игру")
 
     while running:
 
         # 1. Обработка событий
+        e_pressed = False  # однократное нажатие E (эдж-триггер) в этом кадре
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
@@ -608,6 +1004,15 @@ def main():
                         running = False
                     else:
                         paused = not paused
+                # Однократное нажатие E: запуск недоимки ресурсов (без удержания).
+                if event.key == pygame.K_e and not paused:
+                    e_pressed = True
+                # Нажатие R: круговое сканирование радара (только при исправном радаре).
+                if event.key == pygame.K_r and not paused:
+                    radar_scan_active = True
+                    radar_scan_start = pygame.time.get_ticks() / 1000.0
+                    radar_scan_radius = 0.0
+                    print("[RADAR] Сканирование комнаты запущено")
 
             if event.type == pygame.MOUSEBUTTONDOWN:
                 if event.button == 3:  # Правая кнопка — запуск ракеты
@@ -616,15 +1021,39 @@ def main():
                     if paused:
                         if pause_quit_rect.collidepoint(event.pos):
                             running = False
+                        if pause_save_rect.collidepoint(event.pos) and pause_save_rect.width > 0:
+                            save_game()
+                            print("[SAVE] Прогресс сохранён")
                         continue
                     # --- ЛОГИКА КЛИКОВ ПО UI ---
 
-                    # 0. Если открыт режим склада
+                    # Мировые меню рисуются в зум-буфер (×COSMIC_ZOOM), поэтому
+                    # координаты клика пересчитываем в координаты виртуального мира.
+                    wpos = (int(event.pos[0] * COSMIC_ZOOM), int(event.pos[1] * COSMIC_ZOOM))
+
+                    # 0. Если открыто меню диагностики корабля
+                    if ship_menu.is_open:
+                        # Клик «съедается» меню (ремонт, выбор модуля)
+                        ship_menu.handle_click(wpos)
+                        continue
+
+                    # 0.1. Если открыта схема обломка (после сканирования)
+                    if wreck_ship_menu.is_open and ui_active and ui_target_wreck:
+                        # Клики по схеме (модули/колонка ремонта) обрабатывает wreck_ship_menu
+                        wreck_ship_menu.handle_click(wpos)
+                        # Клик по "РАЗОБРАТЬ НА РЕСУРСЫ" обрабатывается далее в ветке меню обломка.
+                        # Если клик попал в схему — съедаем его.
+                        if (wreck_ship_menu.ship_rect.collidepoint(wpos) or
+                                getattr(wreck_ship_menu, 'repair_column_rect', None) and
+                                wreck_ship_menu.repair_column_rect.collidepoint(wpos)):
+                            continue
+
+                    # 1. Если открыт режим склада
                     if ui_mode == "storage" and ui_active and ui_target_wreck:
                         clicked_action = False
 
                         for res_name, rect in storage_deposit_rects.items():
-                            if rect.collidepoint(event.pos):
+                            if rect.collidepoint(wpos):
                                 amount = player.inventory.get(res_name, 0)
                                 if amount > 0:
                                     actual = ui_target_wreck.deposit_resource(res_name, amount)
@@ -636,7 +1065,7 @@ def main():
 
                         if not clicked_action:
                             for res_name, rect in storage_withdraw_rects.items():
-                                if rect.collidepoint(event.pos):
+                                if rect.collidepoint(wpos):
                                     amount = ui_target_wreck.storage.get(res_name, 0)
                                     if amount > 0:
                                         actual = player.add_resource(res_name, amount)
@@ -647,7 +1076,7 @@ def main():
                                     break
 
                         if not clicked_action:
-                            if storage_repair_switch_rect.collidepoint(event.pos):
+                            if storage_repair_switch_rect.collidepoint(wpos):
                                 ui_mode = "wreck"
                                 repair_menu_active = False
                                 repair_target_module = None
@@ -670,7 +1099,7 @@ def main():
 
                         repair_btn_rect = pygame.Rect(h_base_x + btn_x, h_base_y + btn_y, btn_w, btn_h)
 
-                        if repair_btn_rect.collidepoint(event.pos):
+                        if repair_btn_rect.collidepoint(wpos):
                             print(f"[ACTION] Нажата кнопка 'РЕМОНТИРОВАТЬ' для модуля: {repair_target_module}")
 
                             current_integrity = ui_target_wreck.modules.get(repair_target_module, 0)
@@ -749,7 +1178,7 @@ def main():
                         # Проходим по всем модулям и проверяем попадание клика
                         for mod_name in ui_target_wreck.modules.keys():
                             rect = pygame.Rect(h_base_x, current_y, btn_w, btn_h)
-                            if rect.collidepoint(event.pos):
+                            if rect.collidepoint(wpos):
                                 clicked_module = mod_name
                                 break
                             current_y += btn_h + gap_y
@@ -770,7 +1199,7 @@ def main():
                                 print(
                                     f"[INFO] Требуется {needed_amount} металла для ремонта '{clicked_module}' до 100%")
 
-                        elif disassemble_button_rect.collidepoint(event.pos):
+                        elif disassemble_button_rect.collidepoint(wpos):
                             wreck = ui_target_wreck
                             for res_name, res_amount in wreck.resources.items():
                                 player.add_resource(res_name, res_amount)
@@ -781,12 +1210,12 @@ def main():
                             print("[ACTION] Обломок разобран на ресурсы")
 
                         # --- НОВАЯ ЛОГИКА: КНОПКА "СЕСТЬ ЗА ШТУРВАЛ" ---
-                        elif pilot_button_rect.collidepoint(event.pos) and pilot_button_rect.width > 0:
+                        elif pilot_button_rect.collidepoint(wpos) and pilot_button_rect.width > 0:
                             print("[ACTION] НАЖАТА КНОПКА 'СЕСТЬ ЗА ШТУРВАЛ'!")
                         # Здесь будет основная логика пересадки. Пока просто выводим в консоль.
                         # Например: player.enter_ship(ui_target_wreck)
 
-                        elif storage_switch_rect.collidepoint(event.pos) and ui_target_wreck.is_habitable:
+                        elif storage_switch_rect.collidepoint(wpos) and ui_target_wreck.is_scanned:
                             ui_mode = "storage"
                             repair_menu_active = False
                             repair_target_module = None
@@ -795,13 +1224,13 @@ def main():
 
                     # 3. Если не отсканировано
                     elif ui_active and ui_target_wreck and not ui_target_wreck.is_scanned:
-                        if scan_button_rect.collidepoint(event.pos):
+                        if scan_button_rect.collidepoint(wpos):
                             drone = ScanDrone(player.x, player.y, ui_target_wreck,
                                               drone_sprite, scan_sprites, return_target=player)
                             drones.append(drone)
                             ui_active = False
                             print("[ACTION] Дрон-сканер запущен")
-                        elif disassemble_button_rect.collidepoint(event.pos):
+                        elif disassemble_button_rect.collidepoint(wpos):
                             pass  # Логика разборки без сканирования
 
         keys = pygame.key.get_pressed()
@@ -809,8 +1238,14 @@ def main():
             # --- ЛОГИКА КНОПКИ ДЕЙСТВИЯ (E) ---
             interaction_target = None
 
-        if (not ui_active and not player.on_planet_surface and not player.is_landing and not player.is_docking and not player.is_docked and not player.is_destroyed and
-                keys[pygame.K_e]):
+        # --- ПЛАНЕТА / СТАНЦИЯ / ОБЛОМОК / ДОБЫЧА ---
+        # Планета, станция, обломок реагируют на удержание E (посадка/стыковка/меню).
+        # Добыча ресурсов запускается ТОЛЬКО по однократному нажатию E (e_pressed),
+        # далее сбор идёт автоматически, пока астероид не добыт полностью.
+        hold_e = keys[pygame.K_e]
+
+        if (not ui_active and not ship_menu.is_open and not player.on_planet_surface and not player.is_landing and not player.is_docking and not player.is_docked and not player.is_destroyed and
+                (hold_e or e_pressed)):
 
             room_x = int(player.x // ROOM_WIDTH)
             room_y = int(player.y // ROOM_HEIGHT)
@@ -872,6 +1307,16 @@ def main():
                             print("[ACTION] Склад открыт")
                         else:
                             ui_mode = "wreck"
+                            # После сканирования открывается схема обломка (как у игрока).
+                            # В опасном секторе (враги, страж, амёбы рядом) меню ремонта недоступно.
+                            if near_wreck.is_scanned and wreck_schema_sprite is not None and not sector_is_dangerous():
+                                wreck_ship_menu.open_wreck(
+                                    wreck_schema_sprite,
+                                    near_wreck,
+                                    player,
+                                    (player.x - camera.x, player.y - camera.y),
+                                    title="СХЕМА ОБЛОМКА"
+                                )
                             print("[ACTION] Меню обломка корабля открыто")
                     else:
                         # 4. Добыча астероида
@@ -923,14 +1368,34 @@ def main():
                                 closest_asteroid = closest_crystal
 
 
-                        if closest_asteroid:
+                        if closest_asteroid and e_pressed:
                             started = player.try_start_collection(closest_asteroid)
                             if started:
                                 print(f"[ACTION] Добыча начата с {closest_asteroid.type_key}")
                             interaction_target = closest_asteroid
+                        # --- МЕНЮ ДИАГНОСТИКИ КОРАБЛЯ (предистория) ---
+                        # Открывается по E, если рядом нет объектов для взаимодействия и врагов.
+                        # Только по однократному нажатию — чтобы не открывалось при удержании.
+                        elif not ship_menu.is_open and e_pressed:
+                            # В опасном секторе (враги, страж, амёбы рядом) меню ремонта недоступно
+                            if not sector_is_dangerous():
+                                ship_menu.open(
+                                    player,
+                                    (player.x - camera.x, player.y - camera.y)
+                                )
+                                print("[SHIP] Открыта диагностика корабля")
 
+        # Лазер добычи держится на сбираемом объекте, пока идёт автономный сбор
+        # (запущен по однократному нажатию E). Без этого белая линия пропала бы.
+        if (not player.on_planet_surface and not player.is_landing and
+                not player.is_docking and not player.is_docked and
+                player.is_collecting and player.collecting_asteroid is not None):
+            interaction_target = player.collecting_asteroid
 
         # --- КНОПКА ОТКАТА (Q) ---
+        if keys[pygame.K_q] and ship_menu.is_open:
+            ship_menu.close()
+            print("[SHIP] Меню диагностики закрыто")
         if keys[pygame.K_q] and ui_active:
             ui_active = False
             ui_target_wreck = None
@@ -938,6 +1403,8 @@ def main():
             repair_menu_active = False
             repair_target_module = None
             ui_mode = "wreck"
+            if wreck_ship_menu.is_open:
+                wreck_ship_menu.close()
             print("[ACTION] Меню обломка закрыто")
 
         if keys[pygame.K_q] and (player.is_docking or player.is_docked):
@@ -949,7 +1416,7 @@ def main():
             print("[ACTION] Выход в космос")
 
         # Вращение и ускорение — ТОЛЬКО в космосе
-        if not player.on_planet_surface and not player.is_landing and not player.is_docking and not player.is_docked and not player.is_destroyed and not ui_active:
+        if not player.on_planet_surface and not player.is_landing and not player.is_docking and not player.is_docked and not player.is_destroyed and not ui_active and not ship_menu.is_open:
 
             if keys[pygame.K_a]:
                 player.rotate(-1)
@@ -959,7 +1426,7 @@ def main():
                 player.accelerate()
 
         # СТРЕЛЬБА (Пробел)
-        if keys[pygame.K_SPACE] and not player.is_docking and not player.is_docked and not player.is_destroyed and not ui_active:
+        if keys[pygame.K_SPACE] and not player.is_docking and not player.is_docked and not player.is_destroyed and not ui_active and not ship_menu.is_open:
             player.shoot(bullet_sprite)
 
         # --- ЛОГИКА ИГРЫ (физика, коллизии, генерация) ---
@@ -1002,7 +1469,7 @@ def main():
 
         # --- ЗАХВАТ ЦЕЛИ ДЛЯ РАКЕТЫ ---
         locked_target = None
-        if current_sector and not player.on_planet_surface and not player.is_landing and not player.is_docking and not player.is_docked and not player.is_destroyed and not ui_active:
+        if current_sector and not player.on_planet_surface and not player.is_landing and not player.is_docking and not player.is_docked and not player.is_destroyed and not ui_active and not ship_menu.is_open:
 
             for obj in current_sector.objects:
                 if isinstance(obj, (ScoutShip, DestroyerShip)) and not obj.is_destroyed:
@@ -1023,7 +1490,7 @@ def main():
         # --- ЗАПУСК РАКЕТЫ ---
         if fire_rocket:
             fire_rocket = False
-            if not player.on_planet_surface and not player.is_landing and not player.is_docking and not player.is_docked and not player.is_destroyed and not ui_active:
+            if not player.on_planet_surface and not player.is_landing and not player.is_docking and not player.is_docked and not player.is_destroyed and not ui_active and not ship_menu.is_open:
                 rocket = Rocket(
                     x=player.x,
                     y=player.y,
@@ -1035,6 +1502,33 @@ def main():
 
         # ВАЖНО: Вызываем update игрока, передавая список объектов.
         hit_asteroid = player.update(world_objects=check_objects)
+
+        # --- ПРЕДУПРЕЖДЕНИЕ ОБ УТЕЧКЕ ТОПЛИВА (красная голограмма над кораблём) ---
+        # Показывается каждые FUEL_LEAK_WARN_INTERVAL секунд, пока есть критическое повреждение.
+        if not paused and not player.is_destroyed:
+            dt = clock.get_time() / 1000.0
+            if player.has_fuel_leak:
+                if leak_warn_cooldown_remaining <= 0:
+                    # Табличка видна, накапливаем время показа и интервал между ними
+                    leak_warn_timer += dt
+                    leak_warn_cooldown_remaining += dt
+                    if leak_warn_timer >= 4.0:
+                        # Показали 4 сек — сбрасываем и уходим в «молчание» на минуту
+                        leak_warn_timer = 0.0
+                        leak_warn_cooldown_remaining = -FUEL_LEAK_WARN_INTERVAL
+                else:
+                    leak_warn_cooldown_remaining -= dt
+            else:
+                # Нет утечки — сбрасываем таймеры
+                leak_warn_timer = 0.0
+                leak_warn_cooldown_remaining = 0.0
+        # Флаг «табличка видна сейчас»
+        show_leak_warning = (
+            not paused and player.has_fuel_leak and
+            leak_warn_cooldown_remaining <= 0 and
+            not player.on_planet_surface and not player.is_destroyed
+        )
+
         # --- ЛОГИКА GAME OVER ---
         if player.is_destroyed and game_over_state == 0:
             game_over_state = 1
@@ -1202,6 +1696,11 @@ def main():
                 obj for obj in current_sector.objects
                 if not (isinstance(obj, SpaceAmoeba) and obj.fully_destroyed)
             ]
+            # ОЧИСТКА РАЗВЕДЧИКОВ, ПОЛНОСТЬЮ РАСТВОРЁННЫХ В АМЁБЕ
+            current_sector.objects = [
+                obj for obj in current_sector.objects
+                if not (isinstance(obj, ScoutShip) and getattr(obj, 'fully_digested', False))
+            ]
         # --- СПАВН ОРБИТАЛЬНОГО СТРАЖА В КОМНАТЕ (1, 0) ---
         if room_x == 1 and room_y == 0 and not warden_spawned and not player.on_planet_surface:
             warden_spawned = True
@@ -1296,8 +1795,8 @@ def main():
             target_y = max(0, min(player.y - CAMERA_HEIGHT // 2, PLANET_ROOM_HEIGHT - CAMERA_HEIGHT))
             camera.topleft = (target_x, target_y)
         else:
-            target_x = player.x - CAMERA_WIDTH // 2
-            target_y = player.y - CAMERA_HEIGHT // 2
+            target_x = player.x - WORLD_WIDTH // 2
+            target_y = player.y - WORLD_HEIGHT // 2
             camera.topleft = (target_x, target_y)
 
         # --- ОТРИСОВКА ---
@@ -1305,7 +1804,9 @@ def main():
             screen.fill((135, 206, 235))
             player.draw(screen, camera.topleft, interaction_target=None)
         else:
-            screen.fill((0, 0, 20))
+            # Игровая сцена космоса рисуется в увеличенный буфер (зум out),
+            # затем сжимается в окно ниже в финальном блоке.
+            world_surf.fill((0, 0, 20))
 
             # Параллакс звёзд
             if backgrounds and "stars" in backgrounds:
@@ -1317,7 +1818,7 @@ def main():
 
                 for x in range(-1, 2):
                     for y in range(-1, 2):
-                        screen.blit(stars, (offset_x + x * w, offset_y + y * h))
+                        world_surf.blit(stars, (offset_x + x * w, offset_y + y * h))
 
             all_objects = []
             if current_sector:
@@ -1347,9 +1848,9 @@ def main():
 
                 if hasattr(obj, 'draw'):
                     if isinstance(obj, (StaticShip, StaticPlanet, Station)):
-                        obj.draw(screen, camera, show_highlight=show_highlight)
+                        obj.draw(world_surf, camera, show_highlight=show_highlight)
                     else:
-                        obj.draw(screen, camera)
+                        obj.draw(world_surf, camera)
 
             # --- СЕРАЯ ОКРУЖНОСТЬ ВОКРУГ MOD04 АСТЕРОИДОВ ---
             if current_sector and current_sector.asteroids:
@@ -1360,7 +1861,7 @@ def main():
                         if dist_sq <= 150 ** 2:
                             sx = int(ast.x - camera.x)
                             sy = int(ast.y - camera.y)
-                            pygame.draw.circle(screen, (128, 128, 128), (sx, sy), 32, 1)
+                            pygame.draw.circle(world_surf, (128, 128, 128), (sx, sy), 32, 1)
 
             # --- СЕРАЯ ОКРУЖНОСТЬ ВОКРУГ ОСКОЛКОВ ---
             for debris in debris_list:
@@ -1370,7 +1871,7 @@ def main():
                 if dist_sq <= 150 ** 2:
                     sx = int(debris.x - camera.x)
                     sy = int(debris.y - camera.y)
-                    pygame.draw.circle(screen, (128, 128, 128), (sx, sy), 40, 1)
+                    pygame.draw.circle(world_surf, (128, 128, 128), (sx, sy), 40, 1)
             # --- СЕРАЯ ОКРУЖНОСТЬ ВОКРУГ КРИСТАЛЛОВ ---
             for crystal in crystals:
                 if crystal.marked_for_removal:
@@ -1379,10 +1880,10 @@ def main():
                 if dist_sq <= 150 ** 2:
                     sx = int(crystal.x - camera.x)
                     sy = int(crystal.y - camera.y)
-                    pygame.draw.circle(screen, (128, 128, 128), (sx, sy), 32, 1)
+                    pygame.draw.circle(world_surf, (128, 128, 128), (sx, sy), 32, 1)
 
             for bullet in player.bullets:
-                bullet.draw(screen, camera)
+                bullet.draw(world_surf, camera)
 
             # --- ПРИЦЕЛЬНАЯ ПОДСКАЗКА ---
             if locked_target:
@@ -1394,11 +1895,11 @@ def main():
                 pygame.draw.rect(reticle, (*HUD_NEON[:3], 120), (0, 0, 80, 80), 1)
                 # Неоновая точка в центре
                 pygame.draw.circle(reticle, (*HUD_NEON[:3], 160), (40, 40), 2)
-                screen.blit(reticle, (sx - 40, sy - 40))
+                world_surf.blit(reticle, (sx - 40, sy - 40))
 
             # --- РАКЕТЫ ---
             for rocket in rockets:
-                rocket.draw(screen, camera)
+                rocket.draw(world_surf, camera)
 
             # Когда создаешь ракеты (или в цикле спавна):
             for r in rockets:
@@ -1407,24 +1908,24 @@ def main():
 
             # --- ВЗРЫВЫ ---
             for exp in explosions:
-                exp.draw(screen, camera)
+                exp.draw(world_surf, camera)
 
             # --- ОСКОЛКИ ---
             for debris in debris_list:
-                debris.draw(screen, camera)
+                debris.draw(world_surf, camera)
 
             # --- КРИСТАЛЛЫ ---
             for crystal in crystals:
                 if not crystal.marked_for_removal:
-                    crystal.draw(screen, camera)
+                    crystal.draw(world_surf, camera)
 
             # --- ДРОНЫ ---
             for drone in drones:
-                drone.draw(screen, camera)
+                drone.draw(world_surf, camera)
 
             # --- ОРБИТАЛЬНЫЙ СТРАЖ ---
             for warden in warden_list:
-                warden.draw(screen, camera)
+                warden.draw(world_surf, camera)
 
             # --- ПУЛИ ИСТРЕБИТЕЛЯ ---
             if not paused:
@@ -1438,20 +1939,34 @@ def main():
                                 player.take_damage(bullet.damage)
                                 obj.bullets.remove(bullet)
                         for bullet in obj.bullets:
-                            bullet.draw(screen, camera)
+                            bullet.draw(world_surf, camera)
 
             # --- МЕНЮ ОБЛОМКА (голографические кнопки) ---
                     # Отрисовка дронов-ремонтников (ПОСЛЕ всех кораблей, но ДО UI)
             # Отрисовка дронов-ремонтников (ПОСЛЕ всех кораблей, но ДО UI)
             for rd in repair_drones:
-                rd.draw(screen, camera)
+                rd.draw(world_surf, camera)
 
             # Полоса прогресса ремонта (если активен дрон-ремонтник)
             h_time = pygame.time.get_ticks() / 1000.0
             for rd in repair_drones:
-                if rd.target_ship and not rd.target_ship.is_disassembled:
-                    draw_repair_progress_bar(screen, rd.target_ship, repair_drones, camera, h_time)
+                if rd.target_ship and not getattr(rd.target_ship, 'is_disassembled', False):
+                    draw_repair_progress_bar(world_surf, rd.target_ship, repair_drones, camera, h_time)
                     break
+
+            # --- ПЛАВНОЕ ЗАТЕМНЕНИЕ ФОНА, когда открыто меню ---
+            # Затемняем только игровой фон (world_surf), UI меню рисует поверх него и остаётся ярким.
+            menu_open = (ship_menu.is_open or wreck_ship_menu.is_open or
+                         (ui_active and ui_target_wreck) or repair_menu_active)
+            menu_dim_target = 120 if menu_open else 0
+            if menu_dim_alpha < menu_dim_target:
+                menu_dim_alpha = min(menu_dim_target, menu_dim_alpha + 4)
+            else:
+                menu_dim_alpha = max(0, menu_dim_alpha - 4)
+            if menu_dim_alpha > 1:
+                dim_surf = pygame.Surface((WORLD_WIDTH, WORLD_HEIGHT), pygame.SRCALPHA)
+                dim_surf.fill((30, 30, 40, int(menu_dim_alpha)))
+                world_surf.blit(dim_surf, (0, 0))
 
             if ui_active and ui_target_wreck:
                 if ui_target_wreck.is_disassembled or (
@@ -1459,6 +1974,8 @@ def main():
                 ):
                     ui_active = False
                     ui_target_wreck = None
+                    if wreck_ship_menu.is_open:
+                        wreck_ship_menu.close()
                 else:
                     wreck_sx = int(ui_target_wreck.x - camera.x)
                     wreck_sy = int(ui_target_wreck.y - camera.y)
@@ -1470,7 +1987,7 @@ def main():
                         h_base_x = wreck_sx + 60
                         h_base_y = wreck_sy - 100
                         storage_repair_switch_rect = draw_storage_ui(
-                            screen, ui_target_wreck, player, resource_surfaces,
+                            world_surf, ui_target_wreck, player, resource_surfaces,
                             h_base_x, h_base_y, h_time,
                             storage_deposit_rects, storage_withdraw_rects
                         )
@@ -1482,59 +1999,94 @@ def main():
                         h_base_y = wreck_sy - h_btn_h - 4
                         scan_button_rect = pygame.Rect(h_base_x, h_base_y, h_btn_w, h_btn_h)
                         disassemble_button_rect = pygame.Rect(h_base_x, h_base_y + h_btn_h + HUD_GAP, h_btn_w, h_btn_h)
-                        draw_hologram_button(screen, "СКАНИРОВАНИЕ",
+                        draw_hologram_button(world_surf, "СКАНИРОВАНИЕ",
                                              h_base_x, h_base_y, h_btn_w, h_btn_h, h_time)
-                        draw_hologram_button(screen, "РАЗОБРАТЬ",
+                        draw_hologram_button(world_surf, "РАЗОБРАТЬ",
                                              h_base_x, h_base_y + h_btn_h + HUD_GAP,
                                              h_btn_w, h_btn_h, h_time)
                     else:
-                        # --- ЭТАП 2: отчёт сканирования ---
-                        h_base_x = wreck_sx + 60
-                        h_base_y = wreck_sy - 80
-                        last_btn_y = draw_hologram_scan_report(
-                            screen, ui_target_wreck.ship_name,
-                            ui_target_wreck.modules,
-                            h_base_x, h_base_y, h_time, module_buttons_rects
-                        )
-                        # --- КНОПКА "РАЗОБРАТЬ НА РЕСУРСЫ" ---
-                        # --- КНОПКА "РАЗОБРАТЬ НА РЕСУРСЫ" ---
-                        h_btn_w, h_btn_h = 200, 30
-                        disassemble_button_rect = pygame.Rect(
-                            h_base_x, last_btn_y + HUD_GAP, h_btn_w, h_btn_h
-                        )
-                        scan_button_rect = pygame.Rect(0, 0, 0, 0)
+                        # --- ЭТАП 2: отчёт сканирования (схема обломка) ---
+                        # Рисуем голографическую схему обломка с модулями и колонкой ремонта.
+                        if wreck_schema_sprite is not None:
+                            # Ключевые модули для активации "СЕСТЬ ЗА ШТУРВАЛ"
+                            hull_ok = ui_target_wreck.modules.get("Корпус", 0) >= 100
+                            engines_ok = ui_target_wreck.modules.get("Двигатель", 0) >= 30
 
-                        draw_hologram_button(screen, "РАЗОБРАТЬ НА РЕСУРСЫ",
-                                             h_base_x, last_btn_y + HUD_GAP,
-                                             h_btn_w, h_btn_h, h_time)
+                            # В опасном секторе (враги, страж, амёбы рядом) меню ремонта недоступно
+                            if not wreck_ship_menu.is_open and not sector_is_dangerous():
+                                wreck_ship_menu.open_wreck(
+                                    wreck_schema_sprite,
+                                    ui_target_wreck,
+                                    player,
+                                    (ui_target_wreck.x - camera.x, ui_target_wreck.y - camera.y),
+                                    title="СХЕМА ОБЛОМКА"
+                                )
+                            wreck_ship_menu.draw(world_surf, mouse_pos=wpos)
+                            module_buttons_rects = {}  # кнопки-модули старым способом не нужны
 
-                        # --- КНОПКА "СЕСТЬ ЗА ШТУРВАЛ" ---
-                        # Проверяем точные ключи: "Корпус" и "Двигатель"
-                        hull_ok = ui_target_wreck.modules.get("Корпус", 0) >= 100
-                        engines_ok = ui_target_wreck.modules.get("Двигатель", 0) >= 30
+                            # Координаты схемы для позиционирования остальных кнопок
+                            sch = wreck_ship_menu.ship_rect
+                            h_base_x = sch.right + 40
+                            h_btn_w, h_btn_h = 200, 30
 
-                        pilot_button_rect = pygame.Rect(0, 0, 0, 0)  # Сброс по умолчанию
-                        pilot_y = 0
+                            # Кнопки "РАЗОБРАТЬ", "СЕСТЬ ЗА ШТУРВАЛ", "СКЛАД" — слева от схемы,
+                            # в столбце, чтобы не пересекаться с колонкой ремонта справа.
+                            base_y = sch.top + 20
+                            disassemble_button_rect = pygame.Rect(
+                                sch.x, base_y, h_btn_w, h_btn_h
+                            )
+                            scan_button_rect = pygame.Rect(0, 0, 0, 0)
+                            draw_hologram_button(world_surf, "РАЗОБРАТЬ НА РЕСУРСЫ",
+                                                 disassemble_button_rect.x,
+                                                 disassemble_button_rect.y,
+                                                 h_btn_w, h_btn_h, h_time)
 
-                        if hull_ok and engines_ok:
-                            pilot_y = last_btn_y + HUD_GAP + h_btn_h + HUD_GAP
-                            pilot_button_rect = pygame.Rect(h_base_x, pilot_y, h_btn_w, h_btn_h)
-                            draw_hologram_button(screen, "СЕСТЬ ЗА ШТУРВАЛ",
-                                                 h_base_x, pilot_y, h_btn_w, h_btn_h, h_time)
+                            # "СЕСТЬ ЗА ШТУРВАЛ" и "СКЛАД" — под кнопкой разборки
+                            pilot_button_rect = pygame.Rect(0, 0, 0, 0)
+                            storage_switch_rect = pygame.Rect(0, 0, 0, 0)
+                            by = base_y + h_btn_h + HUD_GAP
+                            if hull_ok and engines_ok:
+                                pilot_button_rect = pygame.Rect(sch.x, by, h_btn_w, h_btn_h)
+                                draw_hologram_button(world_surf, "СЕСТЬ ЗА ШТУРВАЛ",
+                                                     sch.x, by, h_btn_w, h_btn_h, h_time)
+                                by += h_btn_h + HUD_GAP
+                            if ui_target_wreck.is_scanned:
+                                storage_switch_rect = pygame.Rect(sch.x, by, h_btn_w, h_btn_h)
+                                draw_hologram_button(world_surf, "СКЛАД",
+                                                     sch.x, by, h_btn_w, h_btn_h, h_time)
+                        else:
+                            # Запасной вариант — старый список кнопок модулей
+                            h_base_x = wreck_sx + 60
+                            h_base_y = wreck_sy - 80
+                            last_btn_y = draw_hologram_scan_report(
+                                world_surf, ui_target_wreck.ship_name,
+                                ui_target_wreck.modules,
+                                h_base_x, h_base_y, h_time, module_buttons_rects
+                            )
+                            h_btn_w, h_btn_h = 200, 30
+                            disassemble_button_rect = pygame.Rect(
+                                h_base_x, last_btn_y + HUD_GAP, h_btn_w, h_btn_h
+                            )
+                            scan_button_rect = pygame.Rect(0, 0, 0, 0)
+                            draw_hologram_button(world_surf, "РАЗОБРАТЬ НА РЕСУРСЫ",
+                                                 h_base_x, last_btn_y + HUD_GAP,
+                                                 h_btn_w, h_btn_h, h_time)
 
-                        # --- КНОПКА "СКЛАД" ---
-                        storage_switch_rect = pygame.Rect(0, 0, 0, 0)  # Сброс по умолчанию
-
-                        if ui_target_wreck.is_habitable:
-                            sw_y = last_btn_y + HUD_GAP + h_btn_h + HUD_GAP
-
-                            # Если кнопка пилота есть, сдвигаем склад ниже неё
-                            if pilot_button_rect.width > 0:
-                                sw_y += h_btn_h + HUD_GAP
-
-                            storage_switch_rect = pygame.Rect(h_base_x, sw_y, h_btn_w, h_btn_h)
-                            draw_hologram_button(screen, "СКЛАД",
-                                                 h_base_x, sw_y, h_btn_w, h_btn_h, h_time)
+                            # "СЕСТЬ ЗА ШТУРВАЛ" и "СКЛАД" — под кнопкой разборки
+                            pilot_button_rect = pygame.Rect(0, 0, 0, 0)
+                            storage_switch_rect = pygame.Rect(0, 0, 0, 0)
+                            if hull_ok and engines_ok:
+                                pilot_y = last_btn_y + HUD_GAP + h_btn_h + HUD_GAP
+                                pilot_button_rect = pygame.Rect(h_base_x, pilot_y, h_btn_w, h_btn_h)
+                                draw_hologram_button(world_surf, "СЕСТЬ ЗА ШТУРВАЛ",
+                                                     h_base_x, pilot_y, h_btn_w, h_btn_h, h_time)
+                            if ui_target_wreck.is_scanned:
+                                sw_y = last_btn_y + HUD_GAP + h_btn_h + HUD_GAP
+                                if pilot_button_rect.width > 0:
+                                    sw_y += h_btn_h + HUD_GAP
+                                storage_switch_rect = pygame.Rect(h_base_x, sw_y, h_btn_w, h_btn_h)
+                                draw_hologram_button(world_surf, "СКЛАД",
+                                                     h_base_x, sw_y, h_btn_w, h_btn_h, h_time)
 
                     # --- ОТРИСОВКА МЕНЮ РЕМОНТА (если активно) ---
                     if repair_menu_active and repair_target_module:
@@ -1542,7 +2094,7 @@ def main():
                         repair_menu_y = wreck_sy - 100
 
                         draw_repair_cost_menu(
-                            screen,
+                            world_surf,
                             ui_target_wreck,
                             repair_target_module,
                             repair_needed_amount,
@@ -1552,7 +2104,47 @@ def main():
                         )
 
             # ОТРИСОВКА ИГРОКА
-            player.draw(screen, camera.topleft, interaction_target=interaction_target)
+            player.draw(world_surf, camera.topleft, interaction_target=interaction_target)
+
+            # --- МЕНЮ ДИАГНОСТИКИ/РЕМОНТА КОРАБЛЯ (предистория) ---
+            # Рисуется в мировой буфер (координаты виртуального мира), затем зум-сжимается.
+            if ship_menu.is_open:
+                ship_menu.draw(world_surf, mouse_pos=pygame.mouse.get_pos())
+
+            # --- ПРЕДУПРЕЖДЕНИЕ ОБ УТЕЧКЕ ТОПЛИВА (красная голограмма над кораблём) ---
+            if show_leak_warning:
+                self_px = int(player.x - camera.x)
+                self_py = int(player.y - camera.y)
+                ship_h = player.rect.height if player.rect else 64
+                warn_w, warn_h = 240, 40
+                warn_x = self_px - warn_w // 2
+                warn_y = self_py - ship_h // 2 - 30  # над кораблём
+
+                # Красная полупрозрачная плашка
+                warn_surf = pygame.Surface((warn_w, warn_h), pygame.SRCALPHA)
+                warn_surf.fill((255, 40, 40, 120))
+                pygame.draw.rect(warn_surf, (255, 60, 60), (0, 0, warn_w, warn_h), 2)
+
+                # Мерцающие помехи
+                for i in range(0, warn_h, 6):
+                    shift = int(math.sin(h_time * 5 + i * 0.6) * 2)
+                    line_y = i + shift
+                    if 0 <= line_y < warn_h:
+                        pygame.draw.line(warn_surf, (255, 120, 120, 60),
+                                         (0, line_y), (warn_w, line_y))
+
+                # Текст
+                warn_font = pygame.font.SysFont("consolas", 15, bold=True)
+                warn_text = warn_font.render("ВНИМАНИЕ! УТЕЧКА ТОПЛИВА", True, (255, 255, 255))
+                warn_text_rect = warn_text.get_rect(center=(warn_w // 2, warn_h // 2))
+                warn_surf.blit(warn_text, warn_text_rect)
+                world_surf.blit(warn_surf, (warn_x, warn_y))
+
+            # --- СЖАТИЕ ЗУМ-БУФЕРА В ОКНО (отдаление камеры в COSMIC_ZOOM раз) ---
+            # Буфер world_surf пересоздаётся каждый кадр в начале ветки else;
+            # локальная scaled_view не перетирает постоянный буфер.
+            scaled_view = pygame.transform.smoothscale(world_surf, (CAMERA_WIDTH, CAMERA_HEIGHT))
+            screen.blit(scaled_view, (0, 0))
 
             # --- DEBUG: ИНДИКАТОР НАПРАВЛЕНИЯ ---
             if show_scout_indicator:
@@ -1686,6 +2278,17 @@ def main():
             screen.blit(label_surf, label_rect)
         # --- МИНИ-КАРТА ---
         h_time = pygame.time.get_ticks() / 1000.0
+
+        # Обновляем волну радарного сканирования (если активна)
+        radar_ok = player.modules.get('radar', 0) >= 100
+        if radar_scan_active and radar_ok and not paused:
+            elapsed = h_time - radar_scan_start
+            radar_scan_radius = min(radar_scan_max, elapsed * radar_scan_max / 2.5)
+            if elapsed >= 2.5:
+                radar_scan_active = False
+        elif not radar_ok:
+            radar_scan_active = False
+
         draw_minimap(screen, player, current_sector, debris_list, camera, h_time)
 
         # --- ЭКРАН GAME OVER ---
@@ -1780,18 +2383,10 @@ def main():
             pause_quit_rect = pygame.Rect(btn_x, btn_y_quit, btn_w, btn_h)
             draw_hologram_button(screen, "ВЫЙТИ ИЗ ИГРЫ", btn_x, btn_y_quit, btn_w, btn_h, h_time)
 
-            # Кнопка "СОХРАНИТЬ" — неактивная (серая)
+            # Кнопка "СОХРАНИТЬ" — активная
             btn_y_save = CAMERA_HEIGHT // 2 + 30
             pause_save_rect = pygame.Rect(btn_x, btn_y_save, btn_w, btn_h)
-
-            save_surf = pygame.Surface((btn_w, btn_h), pygame.SRCALPHA)
-            save_surf.fill((*HUD_NEON[:3], 30))
-            pygame.draw.rect(save_surf, (80, 80, 80), (0, 0, btn_w, btn_h), HUD_BORDER_WIDTH)
-            font_btn = pygame.font.SysFont("consolas", 16, bold=True)
-            save_text = font_btn.render("СОХРАНИТЬ", True, (100, 100, 100))
-            save_text_rect = save_text.get_rect(center=(btn_w // 2, btn_h // 2))
-            save_surf.blit(save_text, save_text_rect)
-            screen.blit(save_surf, (btn_x, btn_y_save))
+            draw_hologram_button(screen, "СОХРАНИТЬ", btn_x, btn_y_save, btn_w, btn_h, h_time)
 
         pygame.display.flip()
 

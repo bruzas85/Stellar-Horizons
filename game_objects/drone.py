@@ -172,7 +172,7 @@ class RepairDrone:
     """
     BASE_REPAIR_TIME = 3600 * 5  # 30 секунд при 60 FPS на 100% ремонта
 
-    def __init__(self, start_x, start_y, target_ship, module_name, drone_sprite, return_target=None, repair_amount=None):
+    def __init__(self, start_x, start_y, target_ship, module_name, drone_sprite, return_target=None, repair_amount=None, speed_mult=1.0):
 
         self.x = start_x
         self.y = start_y
@@ -185,9 +185,13 @@ class RepairDrone:
         self.state = "FLYING_AROUND"
 
         # Параметры движения
-        # Вычисляем «безопасный» радиус: половина меньшего размера спрайта, но не больше 60
-        tw = target_ship.sprite.get_width()
-        th = target_ship.sprite.get_height()
+        # Вычисляем «безопасный» радиус: половина меньшего размера спрайта, но не больше 60.
+        # У игрока спрайт называется original_image, у обломка — sprite.
+        ship_sprite = getattr(target_ship, 'sprite', None) or getattr(target_ship, 'original_image', None)
+        tw, th = 64, 64
+        if ship_sprite is not None:
+            tw = ship_sprite.get_width()
+            th = ship_sprite.get_height()
         max_radius = min(tw, th) // 2
         self.orbit_radius = max(10, max_radius // 2)  # примерно четверть от половины → внутри спрайта
         self.fly_speed = 2.0
@@ -212,7 +216,10 @@ class RepairDrone:
             needed_percent = 100 - current_integrity
         self.repair_amount = needed_percent
         self.target_integrity = min(100, current_integrity + needed_percent)
-        self.total_duration = max(30, int((needed_percent / 100.0) * self.BASE_REPAIR_TIME))
+        # speed_mult ускоряет ремонт: >1.0 = быстрее (уменьшает длительность).
+        self.speed_mult = max(0.1, speed_mult)
+        base_duration = (needed_percent / 100.0) * self.BASE_REPAIR_TIME
+        self.total_duration = max(30, int(base_duration / self.speed_mult))
 
         # Эффект луча
         self.spark_timer = 0
@@ -224,9 +231,10 @@ class RepairDrone:
         self.fade_duration = 30
 
     def _pick_new_weld_point(self):
-        """Выбирает случайную точку ВНУТРИ спрайта корабля-обломка."""
-        tw = self.target_ship.sprite.get_width()
-        th = self.target_ship.sprite.get_height()
+        """Выбирает случайную точку ВНУТРИ спрайта корабля-обломка/игрока."""
+        ship_sprite = getattr(self.target_ship, 'sprite', None) or getattr(self.target_ship, 'original_image', None)
+        tw = ship_sprite.get_width() if ship_sprite else 64
+        th = ship_sprite.get_height() if ship_sprite else 64
 
         # Смещаем точку на случайное расстояние внутри размеров спрайта
         offset_x = random.uniform(-tw / 2, tw / 2)
@@ -377,8 +385,9 @@ class RepairDrone:
         # Отрисовка луча сварки (ТОЛЬКО во время фазы welding)
         if self.state == "REPAIRING" and self.repair_substate == "welding":
             # Точка попадания луча — случайная внутри спрайта цели
-            target_w = self.target_ship.sprite.get_width() / 2
-            target_h = self.target_ship.sprite.get_height() / 2
+            ship_sprite = getattr(self.target_ship, 'sprite', None) or getattr(self.target_ship, 'original_image', None)
+            target_w = (ship_sprite.get_width() if ship_sprite else 64) / 2
+            target_h = (ship_sprite.get_height() if ship_sprite else 64) / 2
             hit_x = self.target_ship.x + random.uniform(-target_w, target_w)
             hit_y = self.target_ship.y + random.uniform(-target_h, target_h)
 

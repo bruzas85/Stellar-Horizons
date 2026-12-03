@@ -3,6 +3,7 @@ import pygame
 import math
 import random
 from config import SHIP_ACCELERATION, FUEL_CONSUMPTION_PER_SEC, ENERGY_PER_SHOT, ENERGY_REGEN_PER_SEC
+from config import FUEL_LEAK_TEMPLATE_THRESHOLD, FUEL_LEAK_RATE
 from game_objects.bullet import Bullet
 
 
@@ -74,6 +75,18 @@ class PlayerShip:
         # Здоровье
         self.hp = 100
         self.max_hp = 100
+
+        # --- МОДУЛИ КОРАБЛЯ (предистория: корабль повреждён после атаки конвоя) ---
+        # Целостность каждого модуля в процентах 0..100.
+        # Стартовые повреждения моделируют «катастрофу конвоя».
+        self.modules = {
+            "hull": 60,       # Корпус
+            "engine": 45,     # Двигатель
+            "radar": 30,      # Радар
+            "weapons": 70,    # Вооружение
+            "cargo": 100,     # Грузовой отсек
+        }
+        self.repair_resource = "metal"
         # --- ЭНЕРГИЯ (батареи) ---
         self.energy = 100
         self.max_energy = 100
@@ -83,8 +96,8 @@ class PlayerShip:
         # --- ВНУТРЕННИЕ ТАЙМЕРЫ ---
         self._energy_regen_accum = 0.0
         self._docking_fuel_accum = 0.0
-        # --- ЛИМИТ РЕСУРСОВ ---
-        self.max_resource = 50
+        # --- ЛИМИТ РЕСУРСОВ (вместимость — 100) ---
+        self.max_resource = 100
 
         # --- СОСТОЯНИЕ УНИЧТОЖЕНИЯ ---
         self.is_destroyed = False
@@ -111,9 +124,13 @@ class PlayerShip:
             return  # нет топлива — нет ускорения
         rad = math.radians(self.angle)
         direction = pygame.math.Vector2(math.cos(rad), math.sin(rad))
-        self.velocity += direction * SHIP_ACCELERATION
-        if self.velocity.length() > self.max_speed:
-            self.velocity.scale_to_length(self.max_speed)
+        # Ускорение зависит от состояния двигателя (модуль "engine")
+        power = self.engine_power
+        thrust = SHIP_ACCELERATION * power
+        self.velocity += direction * thrust
+        max_speed = self.max_speed * self.max_speed_mult
+        if self.velocity.length() > max_speed:
+            self.velocity.scale_to_length(max_speed)
         self.is_thrusting = True
         # Расход топлива (пересчёт из секунд в кадры: /60)
         self.fuel = max(0, self.fuel - FUEL_CONSUMPTION_PER_SEC / 60.0)
@@ -271,6 +288,9 @@ class PlayerShip:
             max_distance=300,
             base_velocity=self.velocity
         )
+        # Урон пули зависит от целостности вооружения (модуль "weapons")
+        # Базовый урон пули = 10 (см. game_objects/bullet.py)
+        new_bullet.damage = max(1, int(10 * self.weapon_power))
         new_bullet.set_sprite(bullet_sprite)
 
         self.bullets.append(new_bullet)
@@ -282,7 +302,7 @@ class PlayerShip:
         """Добавляет ресурс с учётом лимита. Возвращает фактически добавленное количество."""
         if name not in self.inventory:
             self.inventory[name] = 0
-        space_left = self.max_resource - self.inventory[name]
+        space_left = self.get_max_cargo() - self.inventory[name]
         if space_left <= 0:
             return 0
         actual = min(amount, space_left)
@@ -293,7 +313,9 @@ class PlayerShip:
     def take_damage(self, amount):
         if self.is_destroyed:
             return
-        self.hp -= amount
+        # Целостность корпуса смягчает получаемый урон
+        hull_factor = 0.5 + (self.modules.get("hull", 0) / 100.0) * 0.5
+        self.hp -= amount * hull_factor
         if self.hp <= 0:
             self.hp = 0
             self.is_destroyed = True
@@ -306,6 +328,97 @@ class PlayerShip:
 
     def set_destroyed_sprite(self, sprite):
         self.destroyed_sprite = sprite
+
+    # ================================================================
+    #  МОДУЛИ КОРАБЛЯ (диагностика и ремонт)
+    # ================================================================
+
+    def get_module_integrity(self, module_name):
+        """Возвращает целостность модуля (0..100)."""
+        return self.modules.get(module_name, 0)
+
+    def get_damaged_modules(self):
+        """Возвращает список названий повреждённых модулей (< 100%)."""
+        return [name for name, val in self.modules.items() if val < 100]
+
+    def repair_module(self, module_name, amount):
+        """Восстанавливает модуль на amount пунктов. Возвращает фактически восстановленное."""
+        if module_name not in self.modules:
+            return 0
+        current = self.modules[module_name]
+        room = 100 - current
+        if room <= 0:
+            return 0
+        actual = min(amount, room)
+        self.modules[module_name] = current + actual
+        # Повышенная целостность корпуса увеличивает максимальное HP.
+        # Пересчёт hp: восстанавливаем пропорционально, чтобы не «лечить» даром.
+        if module_name == "hull":
+            self.max_hp = int(30 + self.modules["hull"] * 0.7)
+            self.hp = min(self.hp, self.max_hp)
+        elif module_name == "cargo":
+            # Синхронизируем лимит ресурсов (используется в HUD-хранилище)
+            self.max_resource = self.get_max_cargo()
+        return actual
+
+    # Множители эффектов модулей на механику (0..1 от целостности)
+    @property
+    def engine_power(self):
+        """Множитель ускорения: повреждённый двигатель меньше разгоняет."""
+        return 0.5 + (self.modules.get("engine", 0) / 100.0) * 0.5
+
+    @property
+    def max_speed_mult(self):
+        """Множитель максимальной скорости."""
+        return 0.6 + (self.modules.get("engine", 0) / 100.0) * 0.4
+
+    @property
+    def weapon_power(self):
+        """Множитель урона: повреждённое вооружение хуже стреляет."""
+        return 0.5 + (self.modules.get("weapons", 0) / 100.0) * 0.5
+
+    @property
+    def radar_power(self):
+        """Множитель дальности взаимодействия/сканирования."""
+        return 0.4 + (self.modules.get("radar", 0) / 100.0) * 0.6
+
+    @property
+    def cargo_capacity(self):
+        """Множитель вместимости грузового отсека."""
+        return 0.5 + (self.modules.get("cargo", 0) / 100.0) * 0.5
+
+    def get_scan_radius(self):
+        """Дальность сканирования/взаимодействия с учётом радара."""
+        # Базовые 250px — как INTERACTION_MAX_DIST в main.py.
+        return int(250 * self.radar_power)
+
+    def get_interaction_radius(self):
+        """Радиус для клавиши E (взаимодействие с объектами)."""
+        # Базовые 150px для сбора, но радар управляет дальностью.
+        return max(80, 250 * self.radar_power)
+
+    def get_max_cargo(self):
+        """Лимит ресурсов с учётом грузового отсека (базовая вместимость — 100)."""
+        return max(10, int(100 * self.cargo_capacity))
+
+    def get_spent_damage(self):
+        """Дополнительный урон от выстрела с учётом вооружения."""
+        return self.weapon_power
+
+    # ================================================================
+    #  КРИТИЧЕСКОЕ ПОВРЕЖДЕНИЕ — УТЕЧКА ТОПЛИВА
+    # ================================================================
+    @property
+    def has_fuel_leak(self):
+        """
+        Утечка топлива возникает, когда корпус или двигатель критически
+        повреждены (ниже порога из config). При утечке топливо убывает
+        само собой, даже если корабль стоит.
+        """
+        hull_val = self.modules.get("hull", 0)
+        engine_val = self.modules.get("engine", 0)
+        return (hull_val < FUEL_LEAK_TEMPLATE_THRESHOLD or
+                engine_val < FUEL_LEAK_TEMPLATE_THRESHOLD)
 
 
     def apply_impulse_to(self, obj, force):
@@ -372,9 +485,13 @@ class PlayerShip:
                 regen = int(self._energy_regen_accum)
                 self.energy = min(self.max_energy, self.energy + regen)
                 self._energy_regen_accum -= regen
-        # Фоновый расход топлива: 0.5 единицы в секунду
+        # Фоновый расход топлива: 0.5 единицы в секунду (замедлен в 3 раза)
         if self.fuel > 0 and not self.is_docked:
-            self.fuel -= 0.5 / 60.0
+            # Утечка топлива — топливо убывает заметно быстрее
+            if self.has_fuel_leak:
+                self.fuel -= FUEL_LEAK_RATE / 60.0
+            else:
+                self.fuel -= 0.5 / 60.0 / 3.0
             if self.fuel < 0:
                 self.fuel = 0
 
@@ -467,9 +584,14 @@ class PlayerShip:
                     self.add_resource("crystal", random.randint(0, 3))
                 elif hasattr(asteroid, 'type_key') and asteroid.type_key == "crystal":
                     self.add_resource("crystal", random.randint(5, 10))
+                elif hasattr(asteroid, 'type_key') and asteroid.type_key.startswith("ast_mod04"):
+                    # mod04 — минеральные: больше минералов, меньше металла
+                    self.add_resource("mineral", random.randint(8, 20))
+                    self.add_resource("metal", random.randint(0, 4))
                 else:
-                    self.add_resource("metal", random.randint(5, 16))
-                    self.add_resource("mineral", random.randint(0, 3))
+                    # mod01 — металлические: больше металла, минерал реже и меньше
+                    self.add_resource("metal", random.randint(10, 22))
+                    self.add_resource("mineral", random.randint(0, 2))
                 self.stop_collection()
                 return None
 

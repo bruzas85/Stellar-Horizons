@@ -93,6 +93,14 @@ class SpaceAmoeba:
         self.pending_crystal_count = 0
         self.death_circles = []
 
+        # --- ПЕРЕВАРИВАНИЕ КОРАБЛЯ-РАЗВЕДЧИКА ---
+        # Если амёба схватила разведчика и довела его HP до 0 — она начинает
+        # переваривать его: разведчик растворяется, а амёба ничего не делает 5-10 сек.
+        self.digesting = False
+        self.digest_target = None
+        self.digest_timer = 0.0
+        self.digest_duration = random.uniform(5.0, 10.0)
+
 
         # Для совместимости с main.py
         self.angle = 0
@@ -131,6 +139,11 @@ class SpaceAmoeba:
             return
         if self.death_state != "ALIVE":
             self._update_death()
+            return
+
+        # --- ПЕРЕВАРИВАНИЕ: амёба занята, ни на что не реагирует ---
+        if self.digesting:
+            self._update_digestion()
             return
 
         self.time += 0.016
@@ -262,13 +275,94 @@ class SpaceAmoeba:
                     setattr(self.current_target.velocity, "x", vx * self.absorb_slow_factor)
                     setattr(self.current_target.velocity, "y", vy * self.absorb_slow_factor)
 
+                # Проверяем поглощение корабля до нанесения урона
+                state_before = getattr(self.current_target, "is_destroyed", False)
                 self.current_target.take_damage(self.absorb_damage)
+
+                # --- ЗАПУСК ПЕРЕВАРИВАНИЯ РАЗВЕДЧИКА ---
+                # Если разведчик/корабль только что погиб, находясь внутри амёбы —
+                # амёба начинает переваривание и не реагирует ни на что 5-10 сек.
+                if (not state_before and
+                        getattr(self.current_target, "is_destroyed", False) and
+                        hasattr(self.current_target, "original_image")):
+                    self._start_digestion(self.current_target)
+                    return
 
                 if tdist > 0:
                     pull_x = (tdx / tdist) * self.absorb_pull
                     pull_y = (tdy / tdist) * self.absorb_pull
                     self.current_target.x -= pull_x
                     self.current_target.y -= pull_y
+
+    def _start_digestion(self, ship):
+        """Начинает переваривание уничтоженного корабля (разведчика)."""
+        self.digesting = True
+        self.digest_target = ship
+        self.digest_timer = 0.0
+        self.digest_duration = random.uniform(5.0, 10.0)
+        # Инициализируем серию точек растворения (серые кружочки в мембране)
+        ship.digest_particles = []
+        ship.digest_start_x = self.x
+        ship.digest_start_y = self.y
+        print(f"[DIGEST] Амёба начала переваривать корабль (займёт {self.digest_duration:.1f} сек)")
+
+    def _update_digestion(self):
+        """Обновляет переваривание: тикает таймер, корабль растворяется.
+
+        Амёба во время переваривания стоит на месте (не двигается к цели),
+        но сохраняет «живое» движение: тикает self.time, поэтому тело пульсирует,
+        ядра покачиваются, обводка дышит и щупальца слегка шевелятся.
+        """
+        self.time += 0.016
+        self.digest_timer += 0.016
+
+        ship = self.digest_target
+        if ship is not None:
+            # Подтягиваем корабль к мембране амёбы
+            ship.x = self.x
+            ship.y = self.y
+            ship.angle = 0.0
+            ship.velocity = pygame.math.Vector2(0, 0)
+
+            # Спавним серые кружочки растворения внутри мембраны (изредка)
+            if random.random() < 0.3:
+                if not hasattr(ship, "digest_particles"):
+                    ship.digest_particles = []
+                angle = random.uniform(0, 2 * math.pi)
+                dist = random.uniform(0, self.absorb_radius * 0.8)
+                ship.digest_particles.append({
+                    'dx': math.cos(angle) * dist,
+                    'dy': math.sin(angle) * dist,
+                    'radius': random.uniform(6, 12),
+                    'alpha': 255.0,
+                    'shrink': random.uniform(0.4, 0.9),
+                })
+
+            # Обновляем частицы: уменьшаются и исчезают
+            to_remove = []
+            for p in ship.digest_particles:
+                p['alpha'] -= 60.0 * 0.016
+                p['radius'] = max(1, p['radius'] - p['shrink'] * 0.016)
+                if p['alpha'] <= 0 or p['radius'] <= 1:
+                    to_remove.append(p)
+            for p in to_remove:
+                ship.digest_particles.remove(p)
+
+            # Прогресс растворения корабля: он «съедается» к концу таймера
+            progress = min(1.0, self.digest_timer / self.digest_duration)
+            ship.digest_progress = progress
+
+        # По завершении — заканчиваем переваривание, корабль полностью растворился
+        if self.digest_timer >= self.digest_duration:
+            ship = self.digest_target
+            if ship is not None and hasattr(ship, "digest_progress"):
+                ship.digest_progress = 1.0
+                ship.fully_digested = True
+                print("[DIGEST] Корабль полностью растворился в амёбе")
+            self.digesting = False
+            self.digest_target = None
+            self.digest_timer = 0.0
+            self.absorb_target = None
 
     def _update_death(self):
         self.death_timer += 0.016

@@ -62,6 +62,13 @@ class ScoutShip:
         # Ссылка на сектор — для проверки коллизий с астероидами
         self.sector = None
 
+        # --- ПЕРЕВАРИВАНИЕ АМЁБОЙ ---
+        # Когда амёба поглотила и «съедает» этот разведчик: digest_progress растёт 0..1,
+        # корабль становится ч/б и растворяется, серые частицы внутри мембраны амёбы.
+        self.digest_progress = 0.0
+        self.digest_particles = []
+        self.fully_digested = False
+
 
         self._update_rect()
 
@@ -189,6 +196,10 @@ class ScoutShip:
                 self.angular_velocity -= self.turn_acceleration
 
     def update(self, dt_ms=0, target=None):
+        # Пока амёба переваривает разведчика, он не дрейфует и не обновляется —
+        # его позицию и растворение целиком контролирует амёба.
+        if self.digest_progress > 0 or self.fully_digested:
+            return
         if self.is_destroyed:
             self._drift_destroyed()
             return
@@ -311,9 +322,62 @@ class ScoutShip:
         draw_x = self.x - cam_x
         draw_y = self.y - cam_y
 
+        # --- ПЕРЕВАРИВАНИЕ АМЁБОЙ ---
+        # Полностью растворённый корабль не рисуется.
+        if self.fully_digested:
+            return
+        # Идёт растворение: ч/б, полупрозрачный, с серыми частицами внутри.
+        if self.digest_progress > 0 and self.digest_progress < 1.0:
+            self._draw_digesting(surface, draw_x, draw_y, cam_x, cam_y)
+            return
+
         rotated = pygame.transform.rotate(self.original_image, -self.angle)
         rect = rotated.get_rect(center=(int(draw_x), int(draw_y)))
         surface.blit(rotated, rect)
+
+    def _draw_digesting(self, surface, draw_x, draw_y, cam_x, cam_y):
+        """Рисует разведчика в процессе растворения в амёбе (ч/б + частицы)."""
+        progress = max(0.0, min(1.0, self.digest_progress))
+
+        # Спрайт в оттенках серого, с затемнением по мере растворения
+        rotated = pygame.transform.rotate(self.original_image, -self.angle)
+        try:
+            import numpy as np
+            wpx, hpx = rotated.get_size()
+            rgb = sa.array3d(rotated)  # (w, h, 3)
+            gray = ((rgb[:, :, 0].astype(np.int16) + rgb[:, :, 1] + rgb[:, :, 2]) // 3)
+            # Строим массив для blit_array: форма (h, w, 3) или (h, w, 4)
+            rgba = np.zeros((hpx, wpx, 4), dtype=np.uint8)
+            # array3d в pygame даёт (w, h): транспонируем середину
+            rgba[:, :, 0] = np.transpose(gray)
+            rgba[:, :, 1] = np.transpose(gray)
+            rgba[:, :, 2] = np.transpose(gray)
+            rgba[:, :, 3] = np.transpose(sa.array_alpha(rotated))
+            gray_img = pygame.Surface(rotated.get_size(), pygame.SRCALPHA)
+            sa.blit_array(gray_img, rgba)
+        except Exception:
+            # Любая ошибка массива — упрощённо: серый слой поверх спрайта
+            gray_img = rotated.copy()
+            gray_img.fill((128, 128, 128), special_flags=pygame.BLEND_RGB_MULT)
+
+        # Уменьшаем прозрачность по мере растворения (0% прочность → почти невидим)
+        alpha = int(255 * (1.0 - progress * 0.85))
+        gray_img.set_alpha(max(0, alpha))
+        rect = gray_img.get_rect(center=(int(draw_x), int(draw_y)))
+        surface.blit(gray_img, rect)
+
+        # Серые кружочки растворения (не выходят за рамки мембраны амёбы)
+        for p in getattr(self, 'digest_particles', []):
+            if p['alpha'] <= 0:
+                continue
+            # Координаты частицы относительно положения корабля (= центру амёбы)
+            sx = int(draw_x + p['dx'])
+            sy = int(draw_y + p['dy'])
+            r = max(1, int(p['radius']))
+            a = max(0, int(p['alpha']))
+            circ_surf = pygame.Surface((r * 2 + 4, r * 2 + 4), pygame.SRCALPHA)
+            pygame.draw.circle(circ_surf, (140, 150, 160, a), (r + 2, r + 2), r)
+            surface.blit(circ_surf, (sx - r - 2, sy - r - 2))
 
     def set_destroyed_sprite(self, sprite):
         self.destroyed_sprite = sprite

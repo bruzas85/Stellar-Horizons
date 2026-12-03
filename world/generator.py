@@ -21,16 +21,11 @@ class WorldGenerator:
         if key not in self.sectors:
             sector = Sector(x, y)
 
+            # Стартовая комната (0,0): пучок астероидов вместо пояса.
+            # Пояс закомментирован по требованию — он ещё понадобится в других комнатах.
             if x == 0 and y == 0:
-                sector.generate_belt(
+                sector.generate_clustered_field(
                     asteroid_sprites=asteroid_sprites,
-                    inner_radius=400,
-                    outer_radius=800,
-                    counts={
-                        "ast_mod01_s16": 35,
-                        "ast_mod01_s32": 25,
-                        "ast_mod01_s64": 20
-                    },
                     wreck_sprite=wreck_sprite,
                     planet_sprite=planet_sprite,
                     station_sprite=station_sprite

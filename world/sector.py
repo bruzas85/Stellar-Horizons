@@ -170,32 +170,84 @@ class Sector:
                     )
                     self.asteroids.append(new_asteroid)
 
-            # --- РАЗВЕДЧИК В КОМНАТЕ (0, 1) ---
+            # --- РАЗВЕДЧИКИ В КОМНАТЕ (0, 1) ---
             if self.x == 0 and self.y == 1:
                 from game_objects.enemy import ScoutShip
                 from sprites import get_scout_sprites, get_scout_destroyed_sprite
+                from game_objects.amoeba import SpaceAmoeba
 
                 scout_idle, scout_anim = get_scout_sprites()
                 scout_destroyed = get_scout_destroyed_sprite()
 
-                start_x = self.x * ROOM_WIDTH + ROOM_WIDTH // 2
-                start_y = self.y * ROOM_HEIGHT + ROOM_HEIGHT // 2
+                # 5 разведчиков (был 1, добавляем +4)
+                scouts_to_spawn = 5
+                spawned_scouts = 0
+                for i in range(scouts_to_spawn):
+                    margin = 200
+                    start_x = random.randint(self.x * ROOM_WIDTH + margin,
+                                             (self.x + 1) * ROOM_WIDTH - margin)
+                    start_y = random.randint(self.y * ROOM_HEIGHT + margin,
+                                             (self.y + 1) * ROOM_HEIGHT - margin)
 
-                scout = ScoutShip(
-                    x=start_x,
-                    y=start_y,
-                    idle_sprite=scout_idle,
-                    movement_sprites=scout_anim,
-                    sector_x=self.x,
-                    sector_y=self.y,
-                    room_width=ROOM_WIDTH,
-                    room_height=ROOM_HEIGHT
-                )
-                scout.set_sector(self)
-                scout.set_sector(self)
-                scout.set_destroyed_sprite(scout_destroyed)
-                self.objects.append(scout)
-                print(f"[DEBUG] Разведчик добавлен в комнату ({self.x}, {self.y})")
+                    # Не спавнить слишком близко к другому объекту/амёбе
+                    too_close = False
+                    for obj in self.objects:
+                        if hasattr(obj, "x") and hasattr(obj, "y"):
+                            if math.hypot(start_x - obj.x, start_y - obj.y) < 150:
+                                too_close = True
+                                break
+                    if too_close:
+                        continue
+
+                    scout = ScoutShip(
+                        x=start_x,
+                        y=start_y,
+                        idle_sprite=scout_idle,
+                        movement_sprites=scout_anim,
+                        sector_x=self.x,
+                        sector_y=self.y,
+                        room_width=ROOM_WIDTH,
+                        room_height=ROOM_HEIGHT
+                    )
+                    scout.set_sector(self)
+                    scout.set_sector(self)
+                    scout.set_destroyed_sprite(scout_destroyed)
+                    self.objects.append(scout)
+                    spawned_scouts += 1
+
+                # 7 дополнительных амёб (одна уже есть из generator.py)
+                amoeba_to_add = 7
+                spawned_amoebas = 0
+                for i in range(amoeba_to_add):
+                    margin = 150
+                    ax = random.randint(self.x * ROOM_WIDTH + margin,
+                                        (self.x + 1) * ROOM_WIDTH - margin)
+                    ay = random.randint(self.y * ROOM_HEIGHT + margin,
+                                        (self.y + 1) * ROOM_HEIGHT - margin)
+
+                    too_close = False
+                    for obj in self.objects:
+                        if isinstance(obj, SpaceAmoeba):
+                            if math.hypot(ax - obj.x, ay - obj.y) < 180:
+                                too_close = True
+                                break
+                    if too_close:
+                        continue
+
+                    new_amoeba = SpaceAmoeba(
+                        x=ax,
+                        y=ay,
+                        room_left=self.x * ROOM_WIDTH,
+                        room_top=self.y * ROOM_HEIGHT,
+                        room_right=(self.x + 1) * ROOM_WIDTH,
+                        room_bottom=(self.y + 1) * ROOM_HEIGHT,
+                    )
+                    new_amoeba.set_sector(self)
+                    self.objects.append(new_amoeba)
+                    spawned_amoebas += 1
+
+                print(f"[DEBUG] Комната (0,1): заспавнено {spawned_scouts} разведчиков "
+                      f"(планировалось {scouts_to_spawn}) и +{spawned_amoebas} амёб")
             self.is_generated = True
             print(f"[DEBUG] Комната (0,1): сгенерировано {len(self.asteroids)} астероидов в пучке R=400")
             return
@@ -360,8 +412,24 @@ class Sector:
 
         # --- СТАНЦИЯ В КОМНАТЕ (-1, 1) ---
         if station_sprite and self.x == -1 and self.y == 1:
-            station_x = (self.x * ROOM_WIDTH) + (ROOM_WIDTH // 2)
-            station_y = (self.y * ROOM_HEIGHT) + (ROOM_HEIGHT // 2)
+            # Случайное смещение станции от центра (подальше от пучка астероидов),
+            # но с запасом до краёв комнаты и до объекта.
+            min_clear = 320  # отступ от краёв, чтобы станция не налегала на стены/пучок
+            cx = self.x * ROOM_WIDTH + ROOM_WIDTH // 2
+            cy = self.y * ROOM_HEIGHT + ROOM_HEIGHT // 2
+
+            # Рандомное смещение в пределах ±900px по каждой оси
+            station_x = cx + random.randint(-900, 900)
+            station_y = cy + random.randint(-900, 900)
+
+            # Не выходим за рамки комнаты с учётом отступа
+            left = self.x * ROOM_WIDTH + min_clear
+            right = (self.x + 1) * ROOM_WIDTH - min_clear
+            top = self.y * ROOM_HEIGHT + min_clear
+            bottom = (self.y + 1) * ROOM_HEIGHT - min_clear
+            station_x = max(left, min(right, station_x))
+            station_y = max(top, min(bottom, station_y))
+
             station = Station(sprite=station_sprite, x=station_x, y=station_y)
             self.objects.append(station)
 
@@ -372,7 +440,8 @@ class Sector:
                 if math.hypot(ast.x - station_x, ast.y - station_y) > clear_radius
             ]
             removed = len(self.asteroids) - len([a for a in self.asteroids])
-            print(f"[DEBUG] Станция добавлена в комнату ({self.x}, {self.y}), "
+            print(f"[DEBUG] Станция добавлена в комнату ({self.x}, {self.y}) "
+                  f"в позиции ({station_x}, {station_y}), "
                   f"астероиды в радиусе {clear_radius}px очищены")
 
     def generate_belt(self, asteroid_sprites, inner_radius, outer_radius, counts, wreck_sprite=None,
@@ -464,11 +533,25 @@ class Sector:
             print(f"[DEBUG] Планета добавлена в generate_belt для комнаты ({self.x}, {self.y})")
         # --- СТАНЦИЯ В КОМНАТЕ (-1, 1) ---
         if station_sprite and self.x == -1 and self.y == 1:
-            station_x = (self.x * ROOM_WIDTH) + (ROOM_WIDTH // 2)
-            station_y = (self.y * ROOM_HEIGHT) + (ROOM_HEIGHT // 2)
+            # Случайное смещение станции от центра (подальше от пучка астероидов)
+            min_clear = 320
+            cx = self.x * ROOM_WIDTH + ROOM_WIDTH // 2
+            cy = self.y * ROOM_HEIGHT + ROOM_HEIGHT // 2
+
+            station_x = cx + random.randint(-900, 900)
+            station_y = cy + random.randint(-900, 900)
+
+            left = self.x * ROOM_WIDTH + min_clear
+            right = (self.x + 1) * ROOM_WIDTH - min_clear
+            top = self.y * ROOM_HEIGHT + min_clear
+            bottom = (self.y + 1) * ROOM_HEIGHT - min_clear
+            station_x = max(left, min(right, station_x))
+            station_y = max(top, min(bottom, station_y))
+
             station = Station(sprite=station_sprite, x=station_x, y=station_y)
             self.objects.append(station)
-            print(f"[DEBUG] Станция добавлена в комнату ({self.x}, {self.y})")
+            print(f"[DEBUG] Станция добавлена в generate_belt комнаты ({self.x}, {self.y}) "
+                  f"в позиции ({station_x}, {station_y})")
 
         self.is_generated = True
 
