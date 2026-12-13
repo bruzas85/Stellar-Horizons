@@ -295,6 +295,14 @@ class RepairDrone:
             # Делаем её самой первой, чтобы дрон сразу улетел, как только время вышло
             if self.elapsed_time >= self.total_duration:
                 self.target_ship.modules[self.module_name] = self.target_integrity
+                # HP игрока привязан к целостности корпуса 1:1 — после ремонта
+                # корпуса пересчитываем HP, чтобы он стал соответствовать 100%.
+                recompute = getattr(self.target_ship, "_recompute_hp", None)
+                if recompute and getattr(self.target_ship, "is_wreck", False) is False:
+                    try:
+                        recompute()
+                    except Exception:
+                        pass
                 print(
                     f"[SUCCESS] Модуль '{self.module_name}' отремонтирован до {int(self.target_integrity)}%! Дрон возвращается.")
                 self.state = "RETURNING"

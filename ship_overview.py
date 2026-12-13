@@ -164,12 +164,52 @@ def recipe_available(recipe, inventory):
             return False
     return True
 
-# Палитра: (цвет здорового, цвет повреждённого, цвет текста)
-HEALTHY_COLOR = (0, 255, 200)   # циан
-DAMAGED_COLOR = (150, 45, 45)   # тусклый красный (повреждённые модули — потусклее)
+# --- Палитра модулей ---
+HEALTHY_COLOR = (0, 255, 200)   # циан (целый модуль)
+DAMAGED_COLOR = (150, 45, 45)   # тусклый красный
 HOVER_COLOR = (255, 220, 80)    # жёлтый при наведении
-# Яркий красный — для подсвеченного курсором повреждённого модуля на схеме
 HOVER_DAMAGED_COLOR = (255, 45, 45)
+
+# Промежуточный «оранжевый» для средне повреждённых модулей (~50%)
+ORANGE_COLOR = (255, 150, 0)
+# Яркий красный для сильно повреждённых (~0..10%)
+RED_COLOR = (255, 45, 45)
+
+
+def module_integrity_color(integrity, time_offset=0.0, damaged=True):
+    """Цвет модуля по его целостности — динамический.
+
+    Градиент от здорового (циан) через оранжевый к красному:
+      - integrity близко к 100 (целый)     → циан (HEALTHY_COLOR)
+      - ~50%                               → оранжевый (ORANGE_COLOR)
+      - ~10% и меньше                      → красный (RED_COLOR)
+      - 0%                                 → мигающий красный.
+    """
+    integrity = max(0.0, min(100.0, integrity))
+
+    # Мигание при полном разрушении
+    if integrity <= 0:
+        if int(time_offset * 4) % 2 == 0:
+            return RED_COLOR
+        return (120, 20, 20)
+
+    # Интерполируем по диапазонам:
+    #  100..60  → циан → оранжевый (зелёно-циановый плавно желтеет)
+    #  60..0    → оранжевый → красный
+    if integrity >= 60:
+        t = (100 - integrity) / 40.0       # 0..1 (целый → ~60%)
+        return _lerp_color(HEALTHY_COLOR, ORANGE_COLOR, t)
+    else:
+        t = (60 - integrity) / 60.0        # 0..1 (~60% → 0%)
+        return _lerp_color(ORANGE_COLOR, RED_COLOR, t)
+
+
+def _lerp_color(c1, c2, t):
+    """Линейная интерполяция между двумя RGB-цветами."""
+    t = max(0.0, min(1.0, t))
+    return (int(c1[0] + (c2[0] - c1[0]) * t),
+            int(c1[1] + (c2[1] - c1[1]) * t),
+            int(c1[2] + (c2[2] - c1[2]) * t))
 
 # --- КОНФИГУРАЦИЯ СХЕМЫ ОБЛОМКА (корабль из наброска, нос вправо) ---
 # Модули StaticShip после сканирования имеют русские ключи:
@@ -571,6 +611,15 @@ class ShipOverviewMenu:
                     updater()
                 except Exception:
                     pass
+        # HP игрока привязан к целостности корпуса 1:1 — после мгновенного
+        # ремонта корпуса пересчитываем HP.
+        if module_key == "hull":
+            recompute = getattr(owner, "_recompute_hp", None)
+            if recompute:
+                try:
+                    recompute()
+                except Exception:
+                    pass
 
         print(
             f"[SHIP] Отремонтирован модуль '{self.module_names.get(module_key, module_key)}' "
@@ -581,11 +630,12 @@ class ShipOverviewMenu:
     #  Отрисовка
     # ----------------------------------------------------------------
     def _draw_ship_contour(self, surface):
-        """Рисует силуэт корабля с цветом по состоянию корпуса.
+        """Рисует силуэт корабля цветом по состоянию корпуса.
 
-        - корпус повреждён (не выбран): силуэт тускло-красный, фон еле красноватый;
-        - на кнопку «корпус» наведены/нажали (selected/hover): ярко-красный, фон без изменений;
-        - корпус цел: обычный неоновый силуэт.
+        Цвет корпуса зависит от его целостности (динамический градиент, как у
+        модулей): целый — циан, ~50% — оранжевый, ~10% — красный, 0% — мигает.
+        При выделении (наведение на кнопку/модуль или клик по кнопке «корпус»)
+        силуэт НЕ меняет цвет, а его обводка становится жирнее на 1 пиксель.
         """
         hull_key = "hull"
         wreck_hull_keys = ("Корпус",)
@@ -597,42 +647,56 @@ class ShipOverviewMenu:
                     break
 
         hull_integrity = self.owner.modules.get(hull_key, 100)
-        hull_damaged = hull_integrity < 100
         hull_selected = (self.selected_module in (hull_key, "hull", "Корпус") or
                          self.hover_module in (hull_key, "hull", "Корпус"))
 
-        # Решаем, нужен ли красный силуэт
-        if not hull_damaged or self.contour_surface is None:
-            surface.blit(self.contour_surface, (self.ship_rect.x, self.ship_rect.y))
+        if self.contour_surface is None:
             return
+
+        # Цвет корпуса — динамический по целостности (как у модулей).
+        time_offset = getattr(self, "time_offset", 0.0)
+        color = module_integrity_color(hull_integrity, time_offset)
 
         cw, ch = self.contour_surface.get_size()
         tinted = pygame.Surface((cw, ch), pygame.SRCALPHA)
 
-        if hull_selected:
-            # Ярко-красный силуэт, фон без изменений (прозрачный)
-            outline = (255, 60, 60, 230)
-            inner = (255, 40, 40, 90)
-            inner_bg = (255, 30, 30, 6)      # фон меняется слабо, почти незаметно
-        else:
-            # Тускло-красный силуэт + еле красноватый фон
-            outline = (160, 80, 80, 200)
-            inner = (120, 60, 60, 60)
-            inner_bg = (140, 40, 40, 14)     # лёгкая красноватая заливка фона
-
-        # Проходим по пикселям контура: обводка, внутренность, фон перекрашиваем.
+        # Определяем кромку силуэта. Утолщаем (жирнее на 1px) при выделении.
         sw, sh = cw, ch
+        edges = set()
         for x in range(sw):
             for y in range(sh):
                 r, g, b, a = self.contour_surface.get_at((x, y))
                 if a == 0:
                     continue
-                # Пиксель фона (заливка) — еле красноватый; контур обводки — тусклый/яркий.
-                if r > 120 and g > 120 and b > 130 and a < 120:
-                    tinted.set_at((x, y), (inner_bg[0], inner_bg[1], inner_bg[2], a))
+                if a > 150:
+                    edges.add((x, y))
+
+        inner_col = (color[0], color[1], color[2], 40)
+        outline_col = (color[0], color[1], color[2], 220)
+
+        # Проход раскраски: внешняя кромка — яркий цвет, внутри — лёгкая заливка.
+        for x in range(sw):
+            for y in range(sh):
+                r, g, b, a = self.contour_surface.get_at((x, y))
+                if a == 0:
+                    continue
+                is_edge = a > 150
+                if is_edge:
+                    tinted.set_at((x, y), outline_col)
                 else:
-                    col = outline if a > 150 else inner
-                    tinted.set_at((x, y), (col[0], col[1], col[2], a))
+                    tinted.set_at((x, y), inner_col)
+
+        # Утолщение обводки на 1 пиксель при выделении: внутренние пиксели,
+        # соседние с кромкой, тоже делаем яркими (как в _make_module_contour).
+        if hull_selected:
+            for x in range(sw):
+                for y in range(sh):
+                    if (x, y) in edges or tinted.get_at((x, y))[3] == 0:
+                        continue
+                    if any(((nx, ny) in edges)
+                           for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))
+                           if 0 <= nx < sw and 0 <= ny < sh):
+                        tinted.set_at((x, y), outline_col)
 
         surface.blit(tinted, (self.ship_rect.x, self.ship_rect.y))
 
@@ -679,28 +743,26 @@ class ShipOverviewMenu:
         integrity = self.owner.modules.get(mod_key, 0)
         damaged = integrity < 100
 
-        # Цвет маркера и линии модуля.
-        # Повреждённые модули в покое — тускло-красные (DAMAGED_COLOR).
-        # При наведении на модуль/его кнопку, а ТАКЖЕ при клике по кнопке модуля
-        # (selected_module) модуль становится ЯРКО-КРАСНЫМ,
-        # чтобы было понятно, какой именно модуль ремонтируем.
-        if mod_key == self.hover_module or mod_key == self.selected_module:
-            color = HOVER_DAMAGED_COLOR if damaged else HOVER_COLOR
-        else:
-            color = DAMAGED_COLOR if damaged else HEALTHY_COLOR
+        # Цвет модуля всегда по целостности (динамический): целый — циан, ~50% —
+        # оранжевый, ~10% — красный, 0% — мигает. Выделение цвет не меняет.
+        time_offset = getattr(self, "time_offset", 0.0)
+        color = module_integrity_color(integrity, time_offset, damaged=damaged)
+
+        # Выделение: при наведении (hover) ИЛИ выборе (selected) модуль не меняет
+        # цвет, а обводка становится жирнее на 1 пиксель.
+        highlighted = (mod_key == self.hover_module or mod_key == self.selected_module)
 
         # --- Фигура модуля (по типу модуля) ---
-        # При наведении (hover) фигура подсвечивается ярче и крупнее.
-        self._draw_mod_module(surface, mod_key, px, py, color,
-                              highlighted=(mod_key == self.hover_module))
+        self._draw_mod_module(surface, mod_key, px, py, color, highlighted=highlighted)
 
-    def _make_module_contour(self, img, scale):
+    def _make_module_contour(self, img, scale, thick=False):
         """Строит неоновый контур-силуэт изображения модуля (как корпус корабля).
 
         Спрайт масштабируется, обводится по маске: внешняя кромка — яркая линия,
         внутренность — лёгкая заливка. Возвращает SRCALPHA-поверхность с контуром.
         Поверхность не окрашена по модулю — цвет накладывается при отрисовке
         (как силуэт корпуса в _draw_ship_contour).
+        Если thick=True — внешняя кромка делается жирнее (2 пикселя) для выделения.
         """
         w = max(1, int(img.get_width() * scale))
         h = max(1, int(img.get_height() * scale))
@@ -712,6 +774,9 @@ class ShipOverviewMenu:
         mask = pygame.mask.from_surface(scaled)
         surf = pygame.Surface(scaled.get_size(), pygame.SRCALPHA)
         sw, sh = scaled.get_size()
+
+        # Проход 1: запоминаем внешнюю кромку (пиксели на границе маски)
+        edges = set()
         for x in range(sw):
             for y in range(sh):
                 if not mask.get_at((x, y)):
@@ -723,7 +788,26 @@ class ShipOverviewMenu:
                     not mask.get_at((x, max(0, y - 1))) or
                     not mask.get_at((x, min(sh - 1, y + 1)))
                 )
-                surf.set_at((x, y), (*HUD_NEON, 220) if is_edge else (*HUD_NEON, 40))
+                if is_edge:
+                    edges.add((x, y))
+
+        # Проход 2: красим внешнюю кромку как яркий контур; если thick —
+        # добавляем 1 слой внутренних пикселей, соседних с кромкой (утолщение).
+        for x in range(sw):
+            for y in range(sh):
+                if not mask.get_at((x, y)):
+                    continue
+                is_edge = (x, y) in edges
+                is_inner_ring = (
+                    thick and not is_edge and
+                    any(((nx, ny) in edges)
+                        for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))
+                        if 0 <= nx < sw and 0 <= ny < sh)
+                )
+                if is_edge or is_inner_ring:
+                    surf.set_at((x, y), (*HUD_NEON, 220))
+                else:
+                    surf.set_at((x, y), (*HUD_NEON, 40))
         return surf
 
     def _tint_module_contour(self, contour, color, inner_col):
@@ -743,22 +827,25 @@ class ShipOverviewMenu:
         return tinted
 
     def _blit_module_contour(self, surface, key, px, py, color, highlighted, base_scale=1.0):
-        """Наносит контур-силуэт модуля по центру (px, py) заданным цветом."""
+        """Наносит контур-силуэт модуля по центру (px, py) заданным цветом.
+
+        При highlighted фигура НЕ масштабируется и НЕ меняет цвет — только
+        внешняя обводка становится жирнее на 1 пиксель."""
         img = _MODULE_IMAGES.get(key)
         if img is None:
             return
-        scale = base_scale * (1.35 if highlighted else 1.0)
-        # Кеш контуров по ключу и масштабу
+        scale = base_scale
+        # Кеш контуров по ключу, масштабу и толщине обводки
         cache = getattr(self, "_module_contour_cache", None)
         if cache is None:
             cache = {}
             self._module_contour_cache = cache
-        ckey = (key, round(scale, 2))
+        ckey = (key, round(scale, 2), bool(highlighted))
         contour = cache.get(ckey)
         if contour is None:
-            contour = self._make_module_contour(img, scale)
+            contour = self._make_module_contour(img, scale, thick=highlighted)
             cache[ckey] = contour
-        # Цвета: повреждённый/здоровый/наведение уже передан в color и inner.
+        # Цвет: динамический (по целостности), уже передан в color. inner — заливка.
         inner = (color[0], color[1], color[2], 40)
         tinted = self._tint_module_contour(contour, color, inner)
         surface.blit(tinted, tinted.get_rect(center=(px, py)))

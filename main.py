@@ -61,40 +61,35 @@ def draw_hud(screen, player, font, resource_surfaces, start_x, y_offset=20):
 def draw_hologram_cursor(surface):
     """Рисует голографический прицел-курсор поверх экрана в стиле HUD корабля.
 
-    Рисуется в экранных координатах (не масштабируется зумом). Кольцо с 4
-    короткими штрихами по углам, центральная точка, лёгкое свечение."""
+    Рисуется в экранных координатах (не масштабируется зумом). Тонкое кольцо,
+    четыре коротких деликатных перекрестных штриха, приглушённое свечение."""
     mx, my = pygame.mouse.get_pos()
     t = pygame.time.get_ticks() / 1000.0
-    color = (*HUD_NEON[:3], 235)
-    glow = (*HUD_GLOW[:3], 90)
 
-    # Радиус кольца слегка «дышит»
-    R = 13 + int(math.sin(t * 4) * 1.5)
+    # Тонкий аккуратный неон — слегка полупрозрачный, без тяжёлого свечения.
+    color = (*HUD_NEON[:3], 190)
+    glow = (*HUD_GLOW[:3], 45)
 
-    # Внешнее свечение (BLEND_ADD — яркое голографическое кольцо)
+    # Радиус кольца спокойно «дышит» (очень мягкая пульсация)
+    R = 11 + int(math.sin(t * 3) * 1)
+
+    # Лёгкое внешнее свечение (тонкое, деликатное)
     glow_surf = pygame.Surface((R * 4, R * 4), pygame.SRCALPHA)
-    pygame.draw.circle(glow_surf, glow, (R * 2, R * 2), R, 2)
+    pygame.draw.circle(glow_surf, glow, (R * 2, R * 2), R, 1)
     surface.blit(glow_surf, (mx - R * 2, my - R * 2), special_flags=pygame.BLEND_ADD)
 
-    # Кольцо
+    # Тонкое кольцо
     pygame.draw.circle(surface, color, (mx, my), R, 1)
 
-    # 4 штриха по сторонам (как прицел)
+    # 4 аккуратных штриха по сторонам (короткие, тонкие) — как мягкое перекрестие
+    tick = 3
     for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        outer = R + 5
-        inner = R + 2
         pygame.draw.line(surface, color,
-                         (mx + dx * inner, my + dy * inner),
-                         (mx + dx * outer, my + dy * outer), 1)
+                         (mx + dx * (R), my + dy * (R)),
+                         (mx + dx * (R + tick), my + dy * (R + tick)), 1)
 
-    # Уголки (диагонали)
-    for sxp, syp in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
-        pygame.draw.line(surface, color,
-                         (mx + sxp * (R - 4), my + syp * (R - 4)),
-                         (mx + sxp * (R + 2), my + syp * (R + 2)), 1)
-
-    # Центральная точка
-    pygame.draw.circle(surface, color, (mx, my), 2)
+    # Центральная точка (меньше, чтобы не было «жирно»)
+    pygame.draw.circle(surface, color, (mx, my), 1)
 
 
 def main():
@@ -102,9 +97,8 @@ def main():
     screen = pygame.display.set_mode((CAMERA_WIDTH, CAMERA_HEIGHT))
     pygame.display.set_caption('Stellar Horizons - Asteroid Belt')
     clock = pygame.time.Clock()
-
-    # Скрываем системный курсор — вместо него рисуем голографический прицел.
-    pygame.mouse.set_visible(False)
+    # Системный курсор остаётся видимым в стартовом меню (показывается до входа
+    # в игру). В игровом цикле он скрывается и заменяется голографическим прицелом.
 
     backgrounds = get_backgrounds()
     idle_sprite, movement_sprites = get_ship_sprites(4)
@@ -1204,6 +1198,9 @@ def main():
     if chosen == "load":
         if not load_game(chosen_save_path):
             print("[START] Сейв не найден — начинаем новую игру")
+
+    # В игровом цикле системный курсор скрываем — рисуем голографический прицел.
+    pygame.mouse.set_visible(False)
 
     while running:
 
@@ -2686,9 +2683,8 @@ def main():
             pause_save_rect = pygame.Rect(btn_x, btn_y_save, btn_w, btn_h)
             draw_hologram_button(screen, "СОХРАНИТЬ", btn_x, btn_y_save, btn_w, btn_h, h_time)
 
-        # --- ГОЛОГРАФИЧЕСКИЙ КУРСОР-ПРИЦЕЛ (поверх всего) ---
-        if not paused:
-            draw_hologram_cursor(screen)
+        # --- ГОЛОГРАФИЧЕСКИЙ КУРСОР-ПРИЦЕЛ (поверх всего, в т.ч. в паузе) ---
+        draw_hologram_cursor(screen)
 
         pygame.display.flip()
 
