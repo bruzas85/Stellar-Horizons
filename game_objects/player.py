@@ -3,7 +3,8 @@ import pygame
 import math
 import random
 from config import SHIP_ACCELERATION, FUEL_CONSUMPTION_PER_SEC, ENERGY_PER_SHOT, ENERGY_REGEN_PER_SEC
-from config import FUEL_LEAK_TEMPLATE_THRESHOLD, FUEL_LEAK_RATE
+from config import FUEL_LEAK_TEMPLATE_THRESHOLD
+from config import HULL_FATAL_THRESHOLD, HULL_FATAL_FUEL_RATE, HULL_FATAL_HP_RATE
 from game_objects.bullet import Bullet
 
 
@@ -72,10 +73,6 @@ class PlayerShip:
             "mineral": 0,
             "uranium": 0
         }
-        # Здоровье
-        self.hp = 100
-        self.max_hp = 100
-
         # --- МОДУЛИ КОРАБЛЯ (предистория: корабль повреждён после атаки конвоя) ---
         # Целостность каждого модуля в процентах 0..100.
         # Стартовые повреждения моделируют «катастрофу конвоя».
@@ -83,7 +80,8 @@ class PlayerShip:
             "hull": 60,       # Корпус
             "engine": 45,     # Двигатель
             "radar": 30,      # Радар
-            "weapons": 70,    # Вооружение
+            "weapons": 70,    # Вооружение (пушки)
+            "rockets": 70,    # Ракетный отсек
             "cargo": 100,     # Грузовой отсек
         }
         self.repair_resource = "metal"
@@ -93,6 +91,10 @@ class PlayerShip:
         # --- ТОПЛИВО ---
         self.fuel = 100
         self.max_fuel = 100
+        # --- ЗДОРОВЬЕ привязано к целостности КОРПУСА 1:1 ---
+        # Корпус 100% → HP 100. Если корпус цел на 20%, то и HP 20%.
+        self.max_hp = 100
+        self.hp = self.modules.get("hull", 100)
         # --- ВНУТРЕННИЕ ТАЙМЕРЫ ---
         self._energy_regen_accum = 0.0
         self._docking_fuel_accum = 0.0
@@ -273,17 +275,21 @@ class PlayerShip:
             self.is_collecting = False
             self.collection_start_time = 0.0
 
-    def shoot(self, bullet_sprite):
+    def shoot(self, bullet_sprite, aim_angle=None):
         if self.energy < ENERGY_PER_SHOT:
             return None  # не хватает энергии — выстрел не происходит
         current_time = pygame.time.get_ticks()
         if self.fire_cooldown > 0 and current_time < self.fire_cooldown:
             return None
 
+        # Направление выстрела: если задан угол прицела (по курсору) — летим туда,
+        # независимо от носа корабля. Иначе — по носу.
+        fire_angle = aim_angle if aim_angle is not None else self.angle
+
         new_bullet = Bullet(
             x=self.x,
             y=self.y,
-            angle=self.angle,
+            angle=fire_angle,
             speed=12,
             max_distance=300,
             base_velocity=self.velocity
@@ -309,13 +315,81 @@ class PlayerShip:
         self.inventory[name] += actual
         return actual
 
+    def take_damage(self, amount, attacker_pos=None, attack_dir=None):
+        """Направленный урон по кораблю.
 
-    def take_damage(self, amount):
+        Зоны попадания (относительно носа корабля):
+          - СЗАДИ (вектор к атакующему направлен против носа): страдают ДВИГАТЕЛИ.
+          - СПЕРЕДИ (в направлении носа): страдает РАКЕТНЫЙ ОТСЕК.
+          - ПО БОРТАМ (сбоку): случайно КОРПУС / РАДАР / ВООРУЖЕНИЕ.
+        Если «целевой» модуль уже полностью разрушен (0%), удар принимает КОРПУС.
+
+        amount        — наносимый урон (в HP/модулях).
+        attacker_pos  — (x, y) позиция источника урона. Вектор считается от игрока
+                        к атакующему (игрок → атакующий).
+        attack_dir    — готовый вектор направления ОТ ИГРОКА К АТАКУЮЩЕМУ
+                        (приоритетнее attacker_pos). Если удар — пуля, летящая от
+                        атакующего к игроку, передавайте обратный вектор полёта
+                        (-vx, -vy), т.е. от игрока обратно к источнику.
+        """
         if self.is_destroyed:
             return
-        # Целостность корпуса смягчает получаемый урон
-        hull_factor = 0.5 + (self.modules.get("hull", 0) / 100.0) * 0.5
-        self.hp -= amount * hull_factor
+
+        # --- Определяем направление удара относительно носа корабля ---
+        # Конвенция: вектор направлен ОТ ИГРОКА к атакующему. Тогда:
+        #   атакующий сзади  → локальная -x → двигатели;
+        #   атакующий спереди → локальная +x → ракетный отсек.
+        zone = "hull"   # по умолчанию — корпус
+        if attack_dir is not None:
+            vx, vy = attack_dir[0], attack_dir[1]
+        elif attacker_pos is not None:
+            vx = attacker_pos[0] - self.x
+            vy = attacker_pos[1] - self.y
+        else:
+            vx, vy = 0.0, 0.0
+
+        length = math.hypot(vx, vy)
+        if length > 1e-6:
+            vx /= length
+            vy /= length
+            # Поворачиваем вектор удара в локальную систему корабля (нос = +x)
+            rad = math.radians(self.angle)
+            cos_a, sin_a = math.cos(rad), math.sin(rad)
+            local_x = vx * cos_a + vy * sin_a
+            local_y = -vx * sin_a + vy * cos_a
+
+            # Сектор по локальной X (вдоль носа). Нос = +x (спереди → ракеты),
+            # корма = -x (сзади → двигатели). Борта — по большому |y|.
+            HIT_FRONT_ANGLE = 45.0     # полуширина «носа» в градусах
+            HIT_BACK_ANGLE = 45.0      # полуширина «кормы»
+            ang = math.degrees(math.atan2(local_y, local_x))
+
+            if ang > 180 - HIT_BACK_ANGLE or ang < -(180 - HIT_BACK_ANGLE):
+                zone = "engine"        # сзади → двигатели
+            elif -HIT_FRONT_ANGLE <= ang <= HIT_FRONT_ANGLE:
+                zone = "rockets"       # спереди → ракетный отсек
+            else:
+                # Борта: случайно корпус / радар / вооружение
+                zone = random.choice(["hull", "radar", "weapons"])
+
+        # --- Применяем урон к модулю или корпусу ---
+        fallback_keys = {
+            "engine": "hull",
+            "rockets": "hull",
+        }
+        target_key = zone
+        # Если целевой модуль разрушен (0%) — переводим удар на корпус
+        if self.modules.get(target_key, 0) <= 0 and target_key in fallback_keys:
+            target_key = fallback_keys[target_key]
+
+        if target_key == "hull":
+            # Урон по корпусу: HP прямо связан с целостностью корпуса.
+            # Урон снижает целостность корпуса, а HP следует за ней.
+            lost = self._damage_hull(amount)
+        else:
+            lost = self._damage_module(target_key, amount)
+
+        # --- Проверка на уничтожение ---
         if self.hp <= 0:
             self.hp = 0
             self.is_destroyed = True
@@ -324,7 +398,30 @@ class PlayerShip:
             self.is_thrusting = False
             self.stop_collection()
             print("[DESTROYED] Корабль игрока уничтожен!")
-        print(f"[DAMAGE] HP: {self.hp}/{self.max_hp}")
+        print(f"[DAMAGE] зона={zone}→{target_key} HP: {self.hp:.1f}/{self.max_hp} "
+              f"модули={self.modules}")
+
+    def _damage_module(self, module_name, amount):
+        """Наносит урон модулю. Если модуль уже 0 — тратится на корпус.
+        Возвращает фактически «потраченный» урон."""
+        current = self.modules.get(module_name, 0)
+        if current <= 0:
+            return self._damage_hull(amount)
+        absorbed = min(amount, current)
+        self.modules[module_name] = max(0, current - absorbed)
+        self._recompute_hp()
+        return absorbed
+
+    def _damage_hull(self, amount):
+        """Повреждает корпус: снижает его целостность и привязанный к нему HP."""
+        hull = self.modules.get("hull", 100)
+        if hull <= 0:
+            return 0
+        absorbed = min(amount, hull)
+        self.modules["hull"] = max(0, hull - absorbed)
+        # HP повторяет целостность корпуса 1:1 (100% корпус = 100 HP)
+        self._recompute_hp()
+        return absorbed
 
     def set_destroyed_sprite(self, sprite):
         self.destroyed_sprite = sprite
@@ -341,6 +438,16 @@ class PlayerShip:
         """Возвращает список названий повреждённых модулей (< 100%)."""
         return [name for name, val in self.modules.items() if val < 100]
 
+    def _recompute_hp(self):
+        """Пересчитывает HP по целостности КОРПУСА 1:1.
+
+        HP относится только к корпусу: корпус цел на 100% → HP 100%;
+        целостность корпуса 20% → HP 20%. Остальные модули на HP не влияют.
+        """
+        hull = self.modules.get("hull", 100)
+        self.max_hp = 100
+        self.hp = max(0.0, min(100.0, hull))
+
     def repair_module(self, module_name, amount):
         """Восстанавливает модуль на amount пунктов. Возвращает фактически восстановленное."""
         if module_name not in self.modules:
@@ -351,12 +458,10 @@ class PlayerShip:
             return 0
         actual = min(amount, room)
         self.modules[module_name] = current + actual
-        # Повышенная целостность корпуса увеличивает максимальное HP.
+        # Повышенная целостность модулей увеличивает максимальное HP.
         # Пересчёт hp: восстанавливаем пропорционально, чтобы не «лечить» даром.
-        if module_name == "hull":
-            self.max_hp = int(30 + self.modules["hull"] * 0.7)
-            self.hp = min(self.hp, self.max_hp)
-        elif module_name == "cargo":
+        self._recompute_hp()
+        if module_name == "cargo":
             # Синхронизируем лимит ресурсов (используется в HUD-хранилище)
             self.max_resource = self.get_max_cargo()
         return actual
@@ -401,6 +506,48 @@ class PlayerShip:
         """Лимит ресурсов с учётом грузового отсека (базовая вместимость — 100)."""
         return max(10, int(100 * self.cargo_capacity))
 
+    def enter_ship(self, target_ship):
+        """Пересадка игрока на корабль-обломок.
+
+        Переносит корабль игрока в позицию обломка, берёт его спрайт
+        и переносит целостность модулей обломка (корпус, двигатель,
+        вооружение) на корабль игрока. Используется кнопкой «СЕСТЬ ЗА ШТУРВАЛ».
+        """
+        # Становимся в позицию осколка
+        self.x = target_ship.x
+        self.y = target_ship.y
+        self.angle = getattr(target_ship, 'angle', self.angle)
+        self.velocity = pygame.math.Vector2(0, 0)
+        self.angular_velocity = 0.0
+        self.is_thrusting = False
+        self.stop_collection()
+
+        # Запоминаем прежний корабль игрока ДО смены спрайта,
+        # чтобы оставить его на месте после пересадки.
+        self._left_ship_sprite = self.original_image
+        self._left_ship_pos = (self.x, self.y)
+        self._left_ship_angle = self.angle
+
+        # Берём спрайт осколка (неповреждённый оригинал)
+        sprite = getattr(target_ship, '_original_sprite', None) or getattr(target_ship, '_base_sprite', None)
+        if sprite is not None:
+            self.original_image = sprite
+            self.idle_sprite = sprite
+            # Движемся и стоим в одном спрайте осколка: подменяем кадры движения,
+            # чтобы при движении/остановке не «проскакивал» корабль игрока.
+            self.movement_sprites = [sprite]
+
+        # Переносим модули обломка на корабль игрока
+        module_map = {"Корпус": "hull", "Двигатель": "engine", "Вооружение": "weapons"}
+        for wreck_key, player_key in module_map.items():
+            if player_key in self.modules and wreck_key in target_ship.modules:
+                self.modules[player_key] = target_ship.modules[wreck_key]
+
+        # Пересчитываем HP из целостности модулей
+        self._recompute_hp()
+        self._update_rect()
+        print("[TRANSFER] Игрок пересел на корабль-обломок")
+
     def get_spent_damage(self):
         """Дополнительный урон от выстрела с учётом вооружения."""
         return self.weapon_power
@@ -419,6 +566,15 @@ class PlayerShip:
         engine_val = self.modules.get("engine", 0)
         return (hull_val < FUEL_LEAK_TEMPLATE_THRESHOLD or
                 engine_val < FUEL_LEAK_TEMPLATE_THRESHOLD)
+
+    @property
+    def is_hull_fatal(self):
+        """
+        Критическое повреждение: целостность корпуса на фатальном пороге.
+        При этом топливо уходит за ~5 сек, энергия не восстанавливается,
+        HP падает — корабль необратимо уничтожается.
+        """
+        return self.modules.get("hull", 0) <= HULL_FATAL_THRESHOLD
 
 
     def apply_impulse_to(self, obj, force):
@@ -479,7 +635,12 @@ class PlayerShip:
         Основной цикл обновления физики.
         Возвращает объект столкновения, если оно произошло, иначе None."""
         # --- РЕГЕНЕРАЦИЯ ЭНЕРГИИ (от звёзд и планет) ---
-        if self.energy < self.max_energy:
+        # В фатальном повреждении корпуса регенерации нет — энергия уходит.
+        fatal = self.is_hull_fatal
+        if fatal:
+            self.energy = max(0.0, self.energy - ENERGY_REGEN_PER_SEC / 60.0)
+            self._energy_regen_accum = 0.0
+        elif self.energy < self.max_energy:
             self._energy_regen_accum += ENERGY_REGEN_PER_SEC / 60.0
             if self._energy_regen_accum >= 1.0:
                 regen = int(self._energy_regen_accum)
@@ -487,13 +648,21 @@ class PlayerShip:
                 self._energy_regen_accum -= regen
         # Фоновый расход топлива: 0.5 единицы в секунду (замедлен в 3 раза)
         if self.fuel > 0 and not self.is_docked:
-            # Утечка топлива — топливо убывает заметно быстрее
-            if self.has_fuel_leak:
-                self.fuel -= FUEL_LEAK_RATE / 60.0
+            # Фатальное повреждение: топливо уходит очень быстро (~5 сек от полного)
+            if fatal:
+                self.fuel -= HULL_FATAL_FUEL_RATE / 60.0
             else:
                 self.fuel -= 0.5 / 60.0 / 3.0
             if self.fuel < 0:
                 self.fuel = 0
+
+        # Фатальное повреждение: HP уходит, пока корабль не уничтожен.
+        if fatal and self.fuel <= 0 and not self.is_destroyed:
+            # HP привязан к корпусу 1:1, поэтому урон идёт по корпусу.
+            self._damage_hull(HULL_FATAL_HP_RATE / 60.0)
+            if self.hp <= 0:
+                self.hp = 0
+                self.take_damage(999999)
 
                 # --- УНИЧТОЖЕН: корабль не управляется, только дрейфует ---
         if self.is_destroyed:

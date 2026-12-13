@@ -8,6 +8,7 @@
 #
 # Меню закрепляется в момент открытия (anchor) справа от корабля и не дрожит.
 
+import os
 import pygame
 import math
 
@@ -15,13 +16,68 @@ from ui_config import HUD_NEON, HUD_GLOW, HUD_TEXT, HUD_BG_ALPHA, HUD_BORDER_WID
     HUD_NOISE_INTENSITY, HUD_NOISE_LINE_ALPHA, HUD_GLOW_OVERLAY_ALPHA
 from config import REPAIR_COST_PER_PERCENT
 
+# --- Изображения модулей корабля игрока (из папки assets/modules) ---
+# Рисуются поверх неонового контура схемы вместо примитивных фигур.
+# Загружаются отложенно (при первом рендере), т.к. импортируются до pygame.init().
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_MODULES_DIR = os.path.join(_BASE_DIR, "assets", "modules")
+
+
+_MODULE_IMAGES = {
+    "weapons": None,       # Вооружение → пушка (cannon)
+    "rockets": None,       # Ракетный отсек → ракеты (missiles)
+    "radar": None,
+    "engine_left": None,
+    "engine_right": None,
+}
+_MODULE_IMAGES_LOADED = False
+
+
+def _load_module_imgs():
+    """Отложенно загружает изображения модулей (после инициализации pygame).
+
+    Модуль ship_overview импортируется в main.py ДО вызова pygame.init(),
+    поэтому изображения нельзя грузить на уровне импорта — convert_alpha()
+    требует инициализированной подсистемы видео/дисплея.
+    Вызывается при первом отображении схемы корабля игрока.
+    """
+    global _MODULE_IMAGES_LOADED
+    if _MODULE_IMAGES_LOADED:
+        return
+    files = {
+        "weapons": "module_cannon.png",
+        "rockets": "module_missiles.png",
+        "radar": "module_radar.png",
+        "engine_left": "module_engine_left.png",
+        "engine_right": "module_engine_right.png",
+    }
+    for key, fname in files.items():
+        path = os.path.join(_MODULES_DIR, fname)
+        try:
+            _MODULE_IMAGES[key] = pygame.image.load(path).convert_alpha()
+        except Exception:
+            _MODULE_IMAGES[key] = None
+    _MODULE_IMAGES_LOADED = True
+
+# Абсолютные координаты (в локальной системе схемы 260×280, левый верх = 0,0)
+# модулей, заданы пользователем.
+ENGINE_LEFT_SCHEME_POS = (40, 190)
+ENGINE_RIGHT_SCHEME_POS = (220, 190)
+RADAR_SCHEME_POS = (40, 60)
+# Ракетный отсек — там, где раньше было вооружение (верх-центр).
+ROCKETS_SCHEME_POS = (130, 56)
+# Вооружение (пушка) — по центру корпуса, где раньше был маркер «Корпус».
+WEAPONS_SCHEME_POS = (130, 140)
+
 # Русские названия модулей (порядок = порядок отображения)
-MODULE_ORDER = ["hull", "engine", "radar", "weapons", "cargo"]
+# Количество модулей убирают "Грузовой отсек" — он относится к корпусу корабля.
+MODULE_ORDER = ["hull", "engine", "radar", "weapons", "rockets"]
 MODULE_NAMES = {
     "hull": "Корпус",
     "engine": "Двигатель",
     "radar": "Радар",
     "weapons": "Вооружение",
+    "rockets": "Ракетный отсек",
     "cargo": "Грузовой отсек",
 }
 
@@ -35,9 +91,13 @@ MODULE_NAMES = {
 #  - грузовой отсек — нижняя часть корабля (+y)
 MODULE_POSITIONS = {
     "hull": (0.0, 0.0),
-    "engine": (0.55, 0.0),
+    # Двигатели расположены симметрично по флангам кормы: контур схемы после
+    # поворота на 90° (нос вверх) имеет размер 260×280; отступ от центра по
+    # стороне 260 — 75 px, сдвиг по стороне 280 — 30 px вниз (в _draw_module_shape).
+    "engine": (0.0, 0.0),
     "radar": (-0.5, -0.3),
     "weapons": (0.0, -0.6),
+    "rockets": (0.0, -0.6),
     "cargo": (0.0, 0.6),
 }
 
@@ -48,6 +108,7 @@ CALL_DIRECTION = {
     "engine": (1, 0),
     "radar": (-1, 0),
     "weapons": (0, -1),
+    "rockets": (0, -1),
     "cargo": (0, 1),
 }
 
@@ -69,6 +130,7 @@ REPAIR_RECIPES = {
     "engine": {"metal": 40},
     "radar": {"crystal": 5, "metal": 10, "mineral": 25},
     "weapons": {"metal": 40},
+    "rockets": {"metal": 40},
     "cargo": {"crystal": 40},
 }
 
@@ -156,6 +218,8 @@ class ShipOverviewMenu:
         self.module_centers = {}      # {module_key: (px, py)} — центры модулей на схеме
         self.hover_module = None      # модуль под курсором
         self.selected_module = None   # модуль, выбранный первым кликом (дрон вылетает по второму клику)
+        self.engine_zone_left = None  # зоны клика левого/правого двигателя (схема игрока)
+        self.engine_zone_right = None
 
         # Анимация
         self.time_offset = 0.0
@@ -329,16 +393,50 @@ class ShipOverviewMenu:
         """Пересчитывает кликабельные зоны модулей на схеме."""
         self.buttons.clear()
         self.module_centers.clear()
+        self.engine_zone_left = None
+        self.engine_zone_right = None
         rect = self.ship_rect
         for mod_key in self.module_order:
             rx, ry = self.module_positions.get(mod_key, (0.0, 0.0))
             # Центр модуля в экранных координатах схемы
             px = rect.centerx + int(rx * (rect.width / 2))
             py = rect.centery + int(ry * (rect.height / 2))
+            # Абсолютные позиции схемы для модулей, заданных вручную (корабль игрока)
+            if not self.is_wreck_mode:
+                if mod_key == "radar":
+                    px = rect.x + RADAR_SCHEME_POS[0]
+                    py = rect.y + RADAR_SCHEME_POS[1]
+                elif mod_key == "weapons":
+                    px = rect.x + WEAPONS_SCHEME_POS[0]
+                    py = rect.y + WEAPONS_SCHEME_POS[1]
+                elif mod_key == "rockets":
+                    px = rect.x + ROCKETS_SCHEME_POS[0]
+                    py = rect.y + ROCKETS_SCHEME_POS[1]
 
             # Зона клика (небольшая область, чтобы было легко навести)
-            area = pygame.Rect(0, 0, 34, 34)
-            area.center = (px, py)
+            if mod_key == "engine":
+                if not self.is_wreck_mode:
+                    # Двигатели лежат в абсолютных координатах схемы:
+                    # левый (40, 190) и правый (220, 190), обе фигуры 32×32.
+                    lx = rect.x + ENGINE_LEFT_SCHEME_POS[0]
+                    rx = rect.x + ENGINE_RIGHT_SCHEME_POS[0]
+                    ey = rect.y + ENGINE_LEFT_SCHEME_POS[1]
+                    left_zone = pygame.Rect(0, 0, 34, 34)
+                    right_zone = pygame.Rect(0, 0, 34, 34)
+                    left_zone.center = (lx, ey)
+                    right_zone.center = (rx, ey)
+                    self.engine_zone_left = left_zone
+                    self.engine_zone_right = right_zone
+                    # Объединяем в один прямоугольник, покрывающий обе сопла
+                    area = left_zone.union(right_zone)
+                else:
+                    self.engine_zone_left = None
+                    self.engine_zone_right = None
+                    area = pygame.Rect(0, 0, 180, 50)
+                    area.center = (px, py)
+            else:
+                area = pygame.Rect(0, 0, 34, 34)
+                area.center = (px, py)
             self.buttons[mod_key] = area
             # Центр храним отдельно (pygame.Rect не принимает произвольные атрибуты)
             self.module_centers[mod_key] = (px, py)
@@ -593,12 +691,125 @@ class ShipOverviewMenu:
 
         # --- Фигура модуля (по типу модуля) ---
         # При наведении (hover) фигура подсвечивается ярче и крупнее.
-        self._draw_module_shape(surface, mod_key, px, py, color,
-                                highlighted=(mod_key == self.hover_module))
+        self._draw_mod_module(surface, mod_key, px, py, color,
+                              highlighted=(mod_key == self.hover_module))
 
-    def _draw_module_shape(self, surface, mod_key, px, py, color, highlighted=False):
-        """Рисует модуль характерной фигурой (не точкой)."""
-        # При наведении фигура рисуется крупнее и ярче.
+    def _make_module_contour(self, img, scale):
+        """Строит неоновый контур-силуэт изображения модуля (как корпус корабля).
+
+        Спрайт масштабируется, обводится по маске: внешняя кромка — яркая линия,
+        внутренность — лёгкая заливка. Возвращает SRCALPHA-поверхность с контуром.
+        Поверхность не окрашена по модулю — цвет накладывается при отрисовке
+        (как силуэт корпуса в _draw_ship_contour).
+        """
+        w = max(1, int(img.get_width() * scale))
+        h = max(1, int(img.get_height() * scale))
+        try:
+            scaled = pygame.transform.smoothscale(img, (w, h))
+        except Exception:
+            scaled = img
+
+        mask = pygame.mask.from_surface(scaled)
+        surf = pygame.Surface(scaled.get_size(), pygame.SRCALPHA)
+        sw, sh = scaled.get_size()
+        for x in range(sw):
+            for y in range(sh):
+                if not mask.get_at((x, y)):
+                    continue
+                is_edge = (
+                    x == 0 or y == 0 or x == sw - 1 or y == sh - 1 or
+                    not mask.get_at((max(0, x - 1), y)) or
+                    not mask.get_at((min(sw - 1, x + 1), y)) or
+                    not mask.get_at((x, max(0, y - 1))) or
+                    not mask.get_at((x, min(sh - 1, y + 1)))
+                )
+                surf.set_at((x, y), (*HUD_NEON, 220) if is_edge else (*HUD_NEON, 40))
+        return surf
+
+    def _tint_module_contour(self, contour, color, inner_col):
+        """Перекрашивает контур-силуэт модуля под заданный цвет состояния.
+
+        Внешняя кромка (яркая) — цветом color, внутренняя заливка — inner_col."""
+        tinted = contour.copy()
+        sw, sh = tinted.get_size()
+        for x in range(sw):
+            for y in range(sh):
+                r, g, b, a = tinted.get_at((x, y))
+                if a == 0:
+                    continue
+                # яркая кромка (alpha > 150) — цвет color, иначе inner
+                col = color if a > 150 else inner_col
+                tinted.set_at((x, y), (col[0], col[1], col[2], a))
+        return tinted
+
+    def _blit_module_contour(self, surface, key, px, py, color, highlighted, base_scale=1.0):
+        """Наносит контур-силуэт модуля по центру (px, py) заданным цветом."""
+        img = _MODULE_IMAGES.get(key)
+        if img is None:
+            return
+        scale = base_scale * (1.35 if highlighted else 1.0)
+        # Кеш контуров по ключу и масштабу
+        cache = getattr(self, "_module_contour_cache", None)
+        if cache is None:
+            cache = {}
+            self._module_contour_cache = cache
+        ckey = (key, round(scale, 2))
+        contour = cache.get(ckey)
+        if contour is None:
+            contour = self._make_module_contour(img, scale)
+            cache[ckey] = contour
+        # Цвета: повреждённый/здоровый/наведение уже передан в color и inner.
+        inner = (color[0], color[1], color[2], 40)
+        tinted = self._tint_module_contour(contour, color, inner)
+        surface.blit(tinted, tinted.get_rect(center=(px, py)))
+
+    def _draw_mod_module(self, surface, mod_key, px, py, color, highlighted=False):
+        """Рисует модуль корабля игрока неоновым контуром-силуэтом в стиле корпуса.
+
+        Корпус иконку не имеет — его силуэт уже показан как сам контур корабля.
+        Остальные модули (вооружение→пушка, ракетный отсек→ракеты, радар,
+        двигатели) рисуются контуром их изображения.
+        """
+        # --- Режим с изображениями: только для схемы корабля игрока ---
+        if self.is_wreck_mode:
+            self._draw_module_primitive(surface, mod_key, px, py, color, highlighted)
+            return
+
+        _load_module_imgs()
+
+        # Корпус — у него нет отдельной иконки (силуэт самого корабля уже показан)
+        if mod_key == "hull":
+            return
+
+        if mod_key == "engine":
+            self._blit_engine_contours(surface, color, highlighted)
+            return
+
+        # Масштаб: вооружение (пушка) увеличено в 2 раза, ракетный отсек — в 2 раза
+        # и дополнительно уменьшен в 1.5 (итог ~1.33), радар — базовый.
+        if mod_key == "weapons":
+            base_scale = 2.0
+        elif mod_key == "rockets":
+            base_scale = 2.0 / 1.5   # уменьшен в 1.5 раза относительно пушки
+        elif mod_key == "radar":
+            base_scale = 1.0
+        else:
+            base_scale = 1.0
+        self._blit_module_contour(surface, mod_key, px, py, color, highlighted, base_scale)
+
+    def _blit_engine_contours(self, surface, color, highlighted):
+        """Накладывает контуры-силуэты левого и правого двигателей по абсолютным
+        координатам схемы (заданы пользователем: левый 40,190 / правый 220,190)."""
+        rect = self.ship_rect
+        for key, (sx, sy) in (("engine_left", ENGINE_LEFT_SCHEME_POS),
+                              ("engine_right", ENGINE_RIGHT_SCHEME_POS)):
+            # Схемные координаты (левый верх схемы = 0,0) → экранные
+            px = rect.x + sx
+            py = rect.y + sy
+            self._blit_module_contour(surface, key, px, py, color, highlighted, base_scale=2.0)
+
+    def _draw_module_primitive(self, surface, mod_key, px, py, color, highlighted=False):
+        """Процедурная отрисовка примитивом (режим обломка)."""
         flash = 1.35 if highlighted else 1.0
         if mod_key == "hull":
             # Корпус — ромб по центру
@@ -607,14 +818,19 @@ class ShipOverviewMenu:
             pygame.draw.polygon(surface, (*color, 220), pts, 0)
             pygame.draw.polygon(surface, color, pts, 1)
         elif mod_key == "engine":
-            # Двигатель — треугольник (сопло) с хвостом вправо
-            r = int(10 * flash)
-            pts = [(px - r, py - int(8 * flash)), (px - r, py + int(8 * flash)),
-                   (px + int(12 * flash), py)]
-            pygame.draw.polygon(surface, (*color, 220), pts, 0)
-            pygame.draw.polygon(surface, color, pts, 1)
+            offset_engine = int(75 * flash)
+            y_shift = int(30 * flash)
+            base = int(12 * flash)
+            half = int(16 * flash)
+            for side in (-1, 1):
+                ex = px + side * offset_engine
+                ey = py + y_shift
+                pts = [(ex - base, ey - half), (ex + base, ey - half),
+                       (ex + base, ey + half), (ex - base, ey + half)]
+                pygame.draw.polygon(surface, (*color, 220), pts, 0)
+                pygame.draw.polygon(surface, color, pts, 1)
+                pygame.draw.line(surface, color, (ex - base, ey), (ex + base, ey), 1)
         elif mod_key == "radar":
-            # Радар — круг с двумя дугами-«тарелками»
             r = int(9 * flash)
             pygame.draw.circle(surface, (*color, 220), (px, py), r)
             pygame.draw.circle(surface, color, (px, py), r, 1)
@@ -622,7 +838,6 @@ class ShipOverviewMenu:
             pygame.draw.arc(surface, color, (px - rr, py - rr, rr * 2, rr * 2), 1.0, 2.5, 2)
             pygame.draw.arc(surface, color, (px - rr, py - rr, rr * 2, rr * 2), 3.9, 5.4, 2)
         elif mod_key == "weapons":
-            # Вооружение — две пушки (линии с прицельными точками)
             r = int(6 * flash)
             for sx in (-r, r):
                 pygame.draw.line(surface, (*color, 220),
@@ -634,7 +849,6 @@ class ShipOverviewMenu:
                              (px - int(10 * flash), py - int(2 * flash),
                               int(20 * flash), int(4 * flash)), 1)
         elif mod_key == "cargo":
-            # Грузовой отсек — коробка / контейнер
             rect = pygame.Rect(px - int(10 * flash), py - int(8 * flash),
                                int(20 * flash), int(16 * flash))
             pygame.draw.rect(surface, (*color, 220), rect)

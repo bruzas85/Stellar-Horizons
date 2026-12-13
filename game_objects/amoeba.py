@@ -277,6 +277,8 @@ class SpaceAmoeba:
 
                 # Проверяем поглощение корабля до нанесения урона
                 state_before = getattr(self.current_target, "is_destroyed", False)
+                # Амёба охватывает цель со всех сторон — без направленной зоны
+                # (урон просто по корпусу, как раньше). Позиция не передаётся.
                 self.current_target.take_damage(self.absorb_damage)
 
                 # --- ЗАПУСК ПЕРЕВАРИВАНИЯ РАЗВЕДЧИКА ---

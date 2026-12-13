@@ -48,25 +48,8 @@ class Rocket:
         self.trail_sprite = sprite
 
     def update(self):
-        # --- Самонаведение и движение ---
-        if (self.target is not None and not self.target.is_destroyed
-                and self.distance_traveled >= self.homing_start_distance):
-
-            dx = self.target.x - self.x
-            dy = self.target.y - self.y
-            target_angle = math.degrees(math.atan2(dy, dx))
-
-            diff = target_angle - self.angle
-            while diff > 180: diff -= 360
-            while diff < -180: diff += 360
-
-            if abs(diff) <= self.turn_speed:
-                self.angle = target_angle
-            elif diff > 0:
-                self.angle += self.turn_speed
-            else:
-                self.angle -= self.turn_speed
-
+        # --- Движение строго по прямой (по направлению запуска) ---
+        # Самонаведение убрано — ракета летит туда, куда был направлен нос корабля.
         rad = math.radians(self.angle)
         self.x += math.cos(rad) * self.speed
         self.y += math.sin(rad) * self.speed
