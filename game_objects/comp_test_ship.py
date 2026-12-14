@@ -45,6 +45,38 @@ PART_FILES = [
     ("weapon", "destroyer_weapon_00.png"),
 ]
 
+# Стадии разрушения каждого модуля. Список файлов-спрайтов от самой целой
+# (index 0 = 100% HP) к самой разрушенной (последний = min HP). Спрайт
+# выбирается по текущему HP модуля: каждые 20% урона — следующая стадия.
+# Модули без списка стадий имеют только один спрайт (_00) и не меняют вид.
+PART_DAMAGE_STAGES = {
+    "engine_armor": ["destroyer_engine_armor_01.png",
+                     "destroyer_engine_armor_02.png",
+                     "destroyer_engine_armor_03.png",
+                     "destroyer_engine_armor_04.png"],
+    "front_left_armor": ["destroyer_front_left_armor_01.png",
+                         "destroyer_front_left_armor_02.png",
+                         "destroyer_front_left_armor_03.png"],
+    "front_right_armor": ["destroyer_front_right_armor_01.png",
+                          "destroyer_front_right_armor_02.png",
+                          "destroyer_front_right_armor_03.png",
+                          "destroyer_front_right_armor_04.png"],
+    "left_side_armor": ["destroyer_left_side_armor_01.png",
+                        "destroyer_left_side_armor_02.png",
+                        "destroyer_left_side_armor_03.png",
+                        "destroyer_left_side_armor_04.png"],
+    "right_side_armor": ["destroyer_right_side_armor_01.png",
+                         "destroyer_right_side_armor_02.png",
+                         "destroyer_right_side_armor_03.png",
+                         "destroyer_right_side_armor_04.png"],
+}
+
+# Процент HP модуля, после которого включается следующая стадия повреждения.
+# Каждые 20% урона (80%, 60%, 40%, 20%) — очередная стадия.
+DAMAGE_STEP_PERCENT = 20
+# Урон по модулю за одно попадание пули (в процентах HP, одна стадия = 20%).
+HIT_DAMAGE = 20
+
 # Цвет рамки-оболочки коллизии для каждой части (для отладки)
 PART_HITBOX_COLORS = {
     "hull": (255, 255, 255),
@@ -76,20 +108,25 @@ TURRET_TURN_SPEED = 3.0    # скорость поворота пушки к ц�
 def _load_part_sprites():
     """Загружает спрайты частей (лениво, после инициализации pygame).
 
-    Все части повёрнуты на 90° по часовой стрелке при загрузке, чтобы корабль
-    изначально был носом вправо (совпадает с положительным направлением x и
-    с углом корабля 0°)."""
-    sprites = {}
+    Возвращает {key: [стадии...]} — список спрайтов модуля от целого (100%),
+    index 0, до самой разрушенной стадии. Все части повёрнуты на 90° по часовой
+    стрелке при загрузке, чтобы корабль изначально был носом вправо (совпадает
+    с положительным направлением x и с углом корабля 0°)."""
+    src = {}
     for key, fname in PART_FILES:
-        path = os.path.join(_ASSETS, fname)
-        try:
-            img = pygame.image.load(path).convert_alpha()
-            # 90° по часовой стрелке = -90° в системе pygame (CCW положительный)
-            img = pygame.transform.rotate(img, -90)
-            sprites[key] = img
-        except Exception:
-            sprites[key] = None
-    return sprites
+        frames = [fname] + PART_DAMAGE_STAGES.get(key, [])
+        loaded = []
+        for frame_name in frames:
+            path = os.path.join(_ASSETS, frame_name)
+            try:
+                img = pygame.image.load(path).convert_alpha()
+                # 90° по часовой стрелке = -90° в системе pygame (CCW положительный)
+                img = pygame.transform.rotate(img, -90)
+                loaded.append(img)
+            except Exception:
+                loaded.append(None)
+        src[key] = loaded
+    return src
 
 
 class CompTestShip:
@@ -103,23 +140,31 @@ class CompTestShip:
         self.room_right = room_right
         self.room_bottom = room_bottom
 
+        # Загруженные спрайты: {key: [стадии...]}, index 0 = целый модуль.
         self.sprites = _load_part_sprites()
 
-        # Части: {key: {"alive": bool, "rect": Rect (мировая область)}}.
-        # Коллизия — прямоугольник вокруг непрозрачной области спрайта.
-        # Спрайт рисуется центрированным в (self.x, self.y), поэтому левый верх
-        # кадра находится в (self.x - w/2, self.y - h/2), и непрозрачный bbox
+        # Части: {key: {"alive": bool, "rect": Rect (мировая область),
+        #               "hp": float, "max_hp": float}}.
+        # Коллизия — прямоугольник вокруг непрозрачной области спрайта (берём
+        # целую стадию, т.к. повреждённые стадии — тот же корпус). Спрайт
+        # рисуется центрированным в (self.x, self.y), поэтому левый верх кадра
+        # находится в (self.x - w/2, self.y - h/2), и непрозрачный bbox
         # (относительно левого верха кадра) сдвигается на эту же величину.
         self.parts = {}
-        for key, sprite in self.sprites.items():
-            if sprite is None:
-                self.parts[key] = {"alive": False, "rect": pygame.Rect(0, 0, 0, 0)}
+        for key, frames in self.sprites.items():
+            base_sprite = frames[0] if frames else None
+            if base_sprite is None:
+                self.parts[key] = {"alive": False, "rect": pygame.Rect(0, 0, 0, 0),
+                                   "local_rect": pygame.Rect(0, 0, 0, 0),
+                                   "hp": 0.0, "max_hp": 100.0}
                 continue
             # Габариты непрозрачной области спрайта
-            w, h = sprite.get_size()
-            rect = self._opaque_bbox(sprite, w, h)
+            w, h = base_sprite.get_size()
+            rect = self._opaque_bbox(base_sprite, w, h)
             if rect is None:
-                self.parts[key] = {"alive": False, "rect": pygame.Rect(0, 0, 0, 0)}
+                self.parts[key] = {"alive": False, "rect": pygame.Rect(0, 0, 0, 0),
+                                   "local_rect": pygame.Rect(0, 0, 0, 0),
+                                   "hp": 0.0, "max_hp": 100.0}
                 continue
             # Мировая позиция непрозрачной области: левый верх кадра + bbox.
             world_rect = pygame.Rect(
@@ -127,7 +172,13 @@ class CompTestShip:
                 self.y - h // 2 + rect.y,
                 rect.w, rect.h
             )
-            self.parts[key] = {"alive": True, "rect": world_rect}
+            # Локальный прямоугольник (относительно центра корабля, до поворота).
+            local_rect = pygame.Rect(world_rect)
+            local_rect.center = (world_rect.centerx - self.x,
+                                 world_rect.centery - self.y)
+            self.parts[key] = {"alive": True, "rect": world_rect,
+                               "local_rect": local_rect,
+                               "hp": 100.0, "max_hp": 100.0}
 
         self.is_destroyed = False
 
@@ -187,17 +238,37 @@ class CompTestShip:
         self.target_x = (self.room_left + self.room_right) / 2.0
         self.target_y = (self.room_top + self.room_bottom) / 2.0
 
-    def hit(self, bullet_rect):
-        """Проверяет попадание пули по живым частям. При попадании часть
-        отключается (перестаёт рисоваться и ловить пули). Возвращает True,
-        если было попадание."""
+    def hit(self, bullet_rect, damage=None):
+        """Проверяет попадание пули по живым частям. Каждое попадание наносит
+        урон модулю (на одну стадию); при HP ≤ 0 модуль отключается.
+        Возвращает True, если было попадание.
+
+        Коллизия учитывает поворот корабля: центр пули переводится в локальную
+        систему координат корабля (обратно от self.angle) и проверяется по
+        (неповоротённому) локальному прямоугольнику модуля."""
+        dmg = HIT_DAMAGE if damage is None else damage
         hit_any = False
+        if bullet_rect is None:
+            return False
+        # Центр пули в мировых координатах
+        wx = bullet_rect.centerx
+        wy = bullet_rect.centery
+        # Локальные координаты относительно центра корабля
+        lx = wx - self.x
+        ly = wy - self.y
+        # Поворачиваем обратно на угол корабля (в локальную систему спрайта)
+        rad = math.radians(-self.angle)
+        rel_x = lx * math.cos(rad) - ly * math.sin(rad)
+        rel_y = lx * math.sin(rad) + ly * math.cos(rad)
+
         for key, part in self.parts.items():
             if not part["alive"]:
                 continue
-            if part["rect"].colliderect(bullet_rect):
-                part["alive"] = False
+            if part["local_rect"].collidepoint(rel_x, rel_y):
+                part["hp"] = max(0.0, part["hp"] - dmg)
                 hit_any = True
+                if part["hp"] <= 0:
+                    part["alive"] = False
         if not any(p["alive"] for p in self.parts.values()):
             self.is_destroyed = True
         return hit_any
@@ -315,20 +386,45 @@ class CompTestShip:
         else:
             self.turret_angle = angle
 
+    def _current_sprite(self, key):
+        """Возвращает спрайт модуля по текущему HP (нужная стадия разрушения)."""
+        frames = self.sprites.get(key)
+        if not frames:
+            return None
+        part = self.parts.get(key)
+        if part is None or not part["alive"]:
+            # Отключённый/уничтоженный модуль возвращаем самую разрушенную стадию
+            # (или сразу не рисуем) — здесь возвращаем последнюю доступную.
+            return frames[-1] if frames else None
+        # Доступно N стадий: 0 = целый (100%), последняя = min HP.
+        # Считаем целую стадию отдельно: hp=100 → index 0.
+        maxhp = part["max_hp"] or 100.0
+        pct = max(0.0, part["hp"]) / maxhp * 100.0
+        # Стадии повреждений начинаются с index 1 (100% - это index 0).
+        # Каждые DAMAGE_STEP_PERCENT урона — следующая стадия.
+        # Урон порог: 100 - pct = урон в %. Стадия = урон // step.
+        dmg = max(0, 100 - int(pct))
+        stage = dmg // DAMAGE_STEP_PERCENT
+        # stage 0 -> целый спрайт (index 0); урон 20 -> index 1 и т.д.
+        idx = min(stage, len(frames) - 1)
+        return frames[idx]
+
     def _refresh_part_rects(self):
-        """Пересчитывает мировые позиции частей по текущему центру (self.x, self.y)."""
-        for key, sprite in self.sprites.items():
-            if sprite is None:
+        """Обновляет мировые прямоугольники частей по текущему центру и углу.
+        Локальные прямоугольники не меняются (они относительно центра корабля)."""
+        rad = math.radians(self.angle)
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        for key, part in self.parts.items():
+            local = part["local_rect"]
+            if local.width <= 0:
+                part["rect"] = pygame.Rect(0, 0, 0, 0)
                 continue
-            w, h = sprite.get_size()
-            rect = self._opaque_bbox(sprite, w, h)
-            if rect is None:
-                continue
-            self.parts[key]["rect"] = pygame.Rect(
-                self.x - w // 2 + rect.x,
-                self.y - h // 2 + rect.y,
-                rect.w, rect.h
-            )
+            # Центр локального бокса в мировых координатах (с поворотом)
+            cx = self.x + local.centerx * cos_a - local.centery * sin_a
+            cy = self.y + local.centerx * sin_a + local.centery * cos_a
+            part["rect"] = pygame.Rect(int(cx - local.w / 2), int(cy - local.h / 2),
+                                       local.w, local.h)
 
     def draw(self, surface, camera, player=None):
         """Рисует все живые части корабля, центрируя и поворачивая их вокруг
@@ -349,7 +445,7 @@ class CompTestShip:
         for key, part in self.parts.items():
             if not part["alive"] or key == "weapon":
                 continue
-            sprite = self.sprites.get(key)
+            sprite = self._current_sprite(key)
             if sprite is None:
                 continue
             rot = pygame.transform.rotate(sprite, -self.angle)
@@ -359,7 +455,7 @@ class CompTestShip:
         # --- ОРУДИЕ (weapon): повёрнуто вокруг своей оси (центр корабля -14px по -X) ---
         if part_alive := self.parts.get("weapon"):
             if part_alive["alive"]:
-                sprite = self.sprites.get("weapon")
+                sprite = self._current_sprite("weapon")
                 if sprite is not None:
                     # Мировая позиция оси вращения пушки (центр -14px к корме).
                     wpx, wpy = self._turret_pivot_world()
@@ -369,20 +465,32 @@ class CompTestShip:
                     rect = rot.get_rect(center=(int(sx), int(sy)))
                     surface.blit(rot, rect)
 
-    # Отладка: рисуем видимые оболочки коллизий (для каждой живой части)
+    # Отладка: рисуем повёрнутые оболочки коллизий (для каждой живой части)
         if SHOW_TEST_SHIP_HITBOXES:
+            rad = math.radians(self.angle)
+            cos_a = math.cos(rad)
+            sin_a = math.sin(rad)
             for key, part in self.parts.items():
                 if not part["alive"]:
                     continue
                 color = PART_HITBOX_COLORS.get(key, (255, 255, 255))
-                # Мировая → экранные координаты
-                screen_rect = part["rect"].move(
-                    -int(camera.x), -int(camera.y))
-                # Полупрозрачная заливка + рамка
-                fill = pygame.Surface(screen_rect.size, pygame.SRCALPHA)
-                fill.fill((*color, 45))
-                surface.blit(fill, screen_rect.topleft)
-                pygame.draw.rect(surface, color, screen_rect, 1)
+                local = part["local_rect"]
+                if local.width <= 0:
+                    continue
+                # 4 угла локального бокса, повёрнутые на угол корабля
+                half = pygame.math.Vector2(local.w / 2.0, local.h / 2.0)
+                corners_local = [
+                    (local.centerx - half.x, local.centery - half.y),
+                    (local.centerx + half.x, local.centery - half.y),
+                    (local.centerx + half.x, local.centery + half.y),
+                    (local.centerx - half.x, local.centery + half.y),
+                ]
+                pts = []
+                for (lx, ly) in corners_local:
+                    wx = self.x + lx * cos_a - ly * sin_a
+                    wy = self.y + lx * sin_a + ly * cos_a
+                    pts.append((int(wx - camera.x), int(wy - camera.y)))
+                pygame.draw.polygon(surface, color, pts, 1)
 
 
 def create_test_ship(x, y):

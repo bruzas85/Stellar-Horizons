@@ -2393,24 +2393,7 @@ def main():
                         for bullet in obj.bullets:
                             bullet.draw(world_surf, camera)
 
-                        # --- ОТЛАДКА: лучи обзора 60° перед истребителем ---
-                        if getattr(obj, "debug_show_view", False) and not obj.is_destroyed:
-                            _draw_destroyer_view_rays(world_surf, obj, camera)
-
-                        # --- ТЕСТОВАЯ ПОЛОСА: от корабля игрока к истребителю ---
-                        # Рисуется, пока игрок «виден» истребителю (цель в поле зрения,
-                        # линия не перекрыта преградой). Иначе полоса не чертится.
-                        if not obj.is_destroyed and not player.is_destroyed:
-                            _visible = getattr(obj, '_target_visible', False)
-                            if _visible:
-                                p_sx = int(player.x - camera.x)
-                                p_sy = int(player.y - camera.y)
-                                d_sx = int(obj.x - camera.x)
-                                d_sy = int(obj.y - camera.y)
-                                pygame.draw.line(world_surf, (255, 100, 100),
-                                                 (p_sx, p_sy), (d_sx, d_sy), 1)
-
-            # --- МЕНЮ ОБЛОМКА (голографические кнопки) ---
+                        # --- МЕНЮ ОБЛОМКА (голографические кнопки) ---
                     # Отрисовка дронов-ремонтников (ПОСЛЕ всех кораблей, но ДО UI)
             # Отрисовка дронов-ремонтников (ПОСЛЕ всех кораблей, но ДО UI)
             for rd in repair_drones:
