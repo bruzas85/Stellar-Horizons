@@ -123,3 +123,6 @@ logs/
 *.log
 save_data/
 user_data/
+
+# Автосохранение игрового прогресса (не исходный код)
+savegame.json

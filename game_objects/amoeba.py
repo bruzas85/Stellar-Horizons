@@ -107,6 +107,17 @@ class SpaceAmoeba:
         self.is_disassembled = False
         self.sector = None
 
+        # --- ОГЛУШЕНИЕ/СЖАТИЕ ПОЛЕМ РАЗВЕДЧИКА ---
+        self.stun_timer = 0.0        # сколько сек осталось до нормального движения
+        self.stun_duration = 3.0
+        self.stun_scale = 1.0        # множитель размера (сжимается < 1)
+
+    def apply_stun(self, duration):
+        """Амёбу поразило поле разведчика: сжимается, останавливается,
+        медленно шевелится в течение duration секунд."""
+        self.stun_timer = duration
+        self.stun_duration = duration
+
     def set_sector(self, sector):
         self.sector = sector
 
@@ -147,6 +158,34 @@ class SpaceAmoeba:
             return
 
         self.time += 0.016
+
+        # --- ОГЛУШЕНИЕ ПОЛЕМ РАЗВЕДЧИКА ---
+        if self.stun_timer > 0 or self.stun_scale < 0.999:
+            if self.stun_timer > 0:
+                self.stun_timer = max(0.0, self.stun_timer - 0.016)
+                # Сжатие плавно стремится к 1/1.5 (в 1.5 раза меньше) при оглушении
+                target = 1.0 / 1.5
+                # Останавливаемся: гасим скорость почти полностью (медленно шевелится)
+                self.velocity_x *= 0.95
+                self.velocity_y *= 0.95
+                # Медленное «пережёвывающее» колебание, как если бы амёба поедала
+                chomp = math.sin(self.time * 1.6)
+                self.x += math.sin(self.time * 1.3) * 0.5
+                self.y += math.cos(self.time * 1.1) * 0.5
+                self.stun_chomp = chomp
+            else:
+                # Оглушение закончилось — возвращаем размер к норме (плавно)
+                target = 1.0
+            # Плавно возвращаем/держим масштаб к целевому
+            self.stun_scale += (target - self.stun_scale) * 0.08
+            if self.stun_scale >= 0.999:
+                self.stun_scale = 1.0
+            self.x = max(self.room_left + self.base_radius,
+                         min(self.x, self.room_right - self.base_radius))
+            self.y = max(self.room_top + self.base_radius,
+                         min(self.y, self.room_bottom - self.base_radius))
+            # Пока восстанавливается размер — движение ещё заторможено
+            return
 
         self._frames_since_damage += 1
         if self._frames_since_damage > 180:  # 3 сек без урона
@@ -489,7 +528,7 @@ class SpaceAmoeba:
             surface.blit(tentacle_surf, (int(draw_x - tcx), int(draw_y - tcy)))
 
         # --- ТЕЛО АМЁБЫ ---
-        effective_radius = self.base_radius * self.death_scale
+        effective_radius = self.base_radius * self.death_scale * self.stun_scale
         surf_size = int(self.base_radius * 3.6)
         amoeba_surf = pygame.Surface((surf_size, surf_size), pygame.SRCALPHA)
         cx = surf_size // 2

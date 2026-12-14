@@ -27,6 +27,7 @@ from game_objects.drone import ScanDrone, RepairDrone
 from game_objects.amoeba import SpaceAmoeba
 from game_objects.debris import ShipDebris
 from game_objects.transport import TransportShip
+from game_objects.comp_test_ship import CompTestShip
 from sprites import get_destroyer_debris_sprites, get_scout_debris_sprites
 from ui_config import HUD_NEON, HUD_GLOW, HUD_TEXT, HUD_BG_ALPHA, HUD_BORDER_WIDTH, HUD_GAP, HUD_NOISE_INTENSITY, HUD_NOISE_LINE_ALPHA, HUD_GLOW_OVERLAY_ALPHA
 from ship_overview import ShipOverviewMenu
@@ -56,6 +57,22 @@ def draw_hud(screen, player, font, resource_surfaces, start_x, y_offset=20):
         text_surf = font.render(str(count), True, (255, 255, 255))
         screen.blit(text_surf, (text_x, text_y))
         x += 60
+
+
+def _draw_destroyer_view_rays(surface, destroyer, camera):
+    """Отрисовывает лучи обзора истребителя (конус 60° перед носом) — отладка."""
+    length = destroyer.detect_range
+    base_ang = math.radians(destroyer.angle)
+    half = math.radians(destroyer.view_angle / 2.0)
+    cx = int(destroyer.x - camera.x)
+    cy = int(destroyer.y - camera.y)
+    color = (200, 200, 200)
+    # Три луча: левый край, центр, правый край конуса
+    for da in (-half, 0.0, half):
+        ang = base_ang + da
+        ex = int(destroyer.x + math.cos(ang) * length - camera.x)
+        ey = int(destroyer.y + math.sin(ang) * length - camera.y)
+        pygame.draw.line(surface, color, (cx, cy), (ex, ey), 1)
 
 
 def draw_hologram_cursor(surface):
@@ -219,6 +236,13 @@ def main():
     camera = pygame.Rect(0, 0, WORLD_WIDTH, WORLD_HEIGHT)
     # Буфер для зум-out: игровая сцена космоса рисуется сюда, затем сжимается в окно
     world_surf = pygame.Surface((WORLD_WIDTH, WORLD_HEIGHT))
+    # Приближение/отдаление камеры по клавише Z — плавное.
+    # zoom_level: множитель размера буфера (1.0 = вплотную к окну, COSMIC_ZOOM =
+    # отдалено). zoom_target — куда плавно стремимся, zoom_in — переключатель.
+    zoom_level = float(COSMIC_ZOOM)
+    zoom_target = float(COSMIC_ZOOM)
+    zoom_in = False
+    zoom_speed = 0.015     # скорость плавной анимации зума за кадр (плавно)
     fire_rocket = False
     rockets = []
     debris_list = []
@@ -752,7 +776,7 @@ def main():
         def directly_visible(obj):
             """Объект прямо виден, если попадает в область камеры (что на экране)."""
             x0, y0 = camera.x, camera.y
-            x1, y1 = camera.x + WORLD_WIDTH, camera.y + WORLD_HEIGHT
+            x1, y1 = camera.x + camera.width, camera.y + camera.height
             return (x0 <= obj.x <= x1) and (y0 <= obj.y <= y1)
 
         def is_mobile(obj):
@@ -886,8 +910,8 @@ def main():
         # Прямоугольник обзора камеры (камера охватывает WORLD=CAMERA*COSMIC_ZOOM)
         cam_x = (camera.x - room_ox) * scale
         cam_y = (camera.y - room_oy) * scale
-        cam_w = WORLD_WIDTH * scale
-        cam_h = WORLD_HEIGHT * scale
+        cam_w = camera.width * scale
+        cam_h = camera.height * scale
         pygame.draw.rect(mm_surf, (255, 255, 255, 80),
                          (int(cam_x), int(cam_y), int(cam_w), int(cam_h)), 1)
 
@@ -985,9 +1009,9 @@ def main():
         Показывает только исследованные точки интереса (станции, планеты,
         осколки), без астероидов. Всё позади карты затемняется.
         """
-        # Затемняем весь экран
+        # Затемняем весь экран (как в меню паузы)
         dim = pygame.Surface((CAMERA_WIDTH, CAMERA_HEIGHT), pygame.SRCALPHA)
-        dim.fill((20, 22, 30, 170))
+        dim.fill((0, 0, 0, 140))
         surface.blit(dim, (0, 0))
 
         half = GLOBAL_MAP_SIZE // 2
@@ -1235,6 +1259,11 @@ def main():
                             not wreck_ship_menu.is_open and not ui_active:
                         global_map_open = True
                         print("[MAP] Глобальная карта открыта")
+                # Приближение/отдаление камеры по клавише Z (плавное).
+                if event.key == pygame.K_z and not paused:
+                    zoom_in = not zoom_in
+                    zoom_target = 1.0 if zoom_in else COSMIC_ZOOM
+                    print("[ZOOM] Цель зума:", zoom_target)
 
             if event.type == pygame.MOUSEBUTTONDOWN:
                 if event.button == 3:  # Правая кнопка — запуск ракеты
@@ -1661,11 +1690,17 @@ def main():
         if keys[pygame.K_SPACE] and not player.is_docking and not player.is_docked and not player.is_destroyed and not ui_active and not ship_menu.is_open:
             if not player.on_planet_surface:
                 # Курсор в мировых координатах зум-буфера; игрок в буфере — по центру.
+                # Множитель масштаба: при зуме (zoom_in) буфер = окно, иначе ×COSMIC_ZOOM.
                 mx, my = pygame.mouse.get_pos()
-                wx = mx * COSMIC_ZOOM
-                wy = my * COSMIC_ZOOM
-                aim_angle = math.degrees(math.atan2(wy - WORLD_HEIGHT // 2,
-                                                    wx - WORLD_WIDTH // 2))
+                # Курсор в мировых координатах зум-буфера; игрок в буфере — по центру.
+                # Множитель масштаба = текущий плавный зум (zoom_level).
+                mx, my = pygame.mouse.get_pos()
+                wx = mx * zoom_level
+                wy = my * zoom_level
+                cw = CAMERA_WIDTH * zoom_level
+                ch = CAMERA_HEIGHT * zoom_level
+                aim_angle = math.degrees(math.atan2(wy - ch / 2.0,
+                                                    wx - cw / 2.0))
             else:
                 aim_angle = player.angle
             player.shoot(bullet_sprite, aim_angle=aim_angle)
@@ -1744,8 +1779,8 @@ def main():
                 if player_here:
                     for tr in convoy_ships:
                         if not tr.is_destroyed:
-                            in_view = (camera.x <= tr.x <= camera.x + WORLD_WIDTH and
-                                       camera.y <= tr.y <= camera.y + WORLD_HEIGHT)
+                            in_view = (camera.x <= tr.x <= camera.x + camera.width and
+                                       camera.y <= tr.y <= camera.y + camera.height)
                             if in_view or math.hypot(tr.x - player.x, tr.y - player.y) <= 400:
                                 seen_convoy = True
                                 break
@@ -1895,6 +1930,21 @@ def main():
                                 if frag is not None:
                                     new_fragments.append(frag)
                         break
+        # --- ПОПАДАНИЕ ПУЛЬ ПО ТЕСТОВОМУ КОРАБЛЮ ИЗ ЧАСТЕЙ ---
+        if current_sector and current_sector.objects:
+            from game_objects.comp_test_ship import CompTestShip
+            for bullet in player.bullets[:]:
+                if not bullet.is_active():
+                    continue
+                for obj in current_sector.objects:
+                    if not isinstance(obj, CompTestShip) or obj.is_destroyed:
+                        continue
+                    if obj.hit(bullet.rect):
+                        if bullet in player.bullets:
+                            player.bullets.remove(bullet)
+                            explosions.append(Explosion(bullet.x, bullet.y, sparks_sprites))
+                        break
+
         # --- ПОПАДАНИЕ ПУЛЬ ПО АМЁБЕ ---
         if current_sector and current_sector.objects:
             for bullet in player.bullets[:]:
@@ -1925,6 +1975,35 @@ def main():
                             explosions.append(Explosion(bullet.x, bullet.y, sparks_sprites))
                         if tr.is_destroyed and tr in current_sector.objects:
                             current_sector.objects.remove(tr)
+                        break
+
+        # --- ПОПАДАНИЕ ПУЛЬ ПО ВРАЖЕСКИМ КОРАБЛЯМ (разведчик/истребитель) ---
+        if current_sector and current_sector.objects:
+            for bullet in player.bullets[:]:
+                if not bullet.is_active():
+                    continue
+                for obj in current_sector.objects:
+                    if not isinstance(obj, (ScoutShip, DestroyerShip)) or obj.is_destroyed:
+                        continue
+                    if bullet.rect.colliderect(obj.rect):
+                        obj.take_damage(bullet.damage)
+                        # Стрелок обнаружен: истребитель поворачивается к нему
+                        # (даже если выстрел сзади) и вступает в бой.
+                        obj.on_shot_damaged(player)
+                        if bullet in player.bullets:
+                            player.bullets.remove(bullet)
+                            explosions.append(Explosion(bullet.x, bullet.y, sparks_sprites))
+                        # Если враг уничтожен — спавним осколки
+                        if obj.is_destroyed:
+                            debris_sprites = None
+                            if isinstance(obj, DestroyerShip):
+                                debris_sprites = destroyer_debris_sprites
+                            elif isinstance(obj, ScoutShip):
+                                debris_sprites = scout_debris_sprites
+                            if debris_sprites:
+                                for debris_sprite in debris_sprites:
+                                    debris = ShipDebris(obj.x, obj.y, debris_sprite)
+                                    debris_list.append(debris)
                         break
 
         # --- ОБНОВЛЕНИЕ РАКЕТ ---
@@ -2127,14 +2206,37 @@ def main():
         # --- ОЧИСТКА СОБРАННЫХ КРИСТАЛЛОВ ---
         crystals = [c for c in crystals if not c.marked_for_removal]
 
+        # --- ПЛАВНЫЙ ЗУМ (клавиша Z) ---
+        # zoom_level плавно стремится к zoom_target; размер камеры и буфера мира
+        # пересоздаётся под промежуточный масштаб здесь, ДО центрирования камеры,
+        # чтобы позиция игрока оставалась в центре без рывков.
+        if abs(zoom_level - zoom_target) > 0.0005:
+            if zoom_level < zoom_target:
+                zoom_level = min(zoom_target, zoom_level + zoom_speed)
+            else:
+                zoom_level = max(zoom_target, zoom_level - zoom_speed)
+            vw = max(CAMERA_WIDTH, int(round(CAMERA_WIDTH * zoom_level)))
+            vh = max(CAMERA_HEIGHT, int(round(CAMERA_HEIGHT * zoom_level)))
+            if world_surf.get_size() != (vw, vh):
+                world_surf = pygame.Surface((vw, vh))
+            camera.width = vw
+            camera.height = vh
+        else:
+            # Пришли к цели — приводим окончательные размеры
+            vw = max(CAMERA_WIDTH, int(round(CAMERA_WIDTH * zoom_target)))
+            vh = max(CAMERA_HEIGHT, int(round(CAMERA_HEIGHT * zoom_target)))
+            if world_surf.get_size() != (vw, vh):
+                world_surf = pygame.Surface((vw, vh))
+                camera.width, camera.height = vw, vh
+
         # Движение камеры
         if player.on_planet_surface:
             target_x = max(0, min(player.x - CAMERA_WIDTH // 2, PLANET_ROOM_WIDTH - CAMERA_WIDTH))
             target_y = max(0, min(player.y - CAMERA_HEIGHT // 2, PLANET_ROOM_HEIGHT - CAMERA_HEIGHT))
             camera.topleft = (target_x, target_y)
         else:
-            target_x = player.x - WORLD_WIDTH // 2
-            target_y = player.y - WORLD_HEIGHT // 2
+            target_x = player.x - camera.width // 2
+            target_y = player.y - camera.height // 2
             camera.topleft = (target_x, target_y)
 
         # --- ОТРИСОВКА ---
@@ -2143,7 +2245,8 @@ def main():
             player.draw(screen, camera.topleft, interaction_target=None)
         else:
             # Игровая сцена космоса рисуется в увеличенный буфер (зум out),
-            # затем сжимается в окно ниже в финальном блоке.
+            # затем сжимается в окно ниже в финальном блоке. Размер буфера и
+            # camera уже выставлен блоком плавного зума выше (перед движением).
             world_surf.fill((0, 0, 20))
 
             # Параллакс звёзд
@@ -2174,6 +2277,8 @@ def main():
                         obj.update(target=player)
                     elif isinstance(obj, SpaceAmoeba):
                         obj.update(target=player)
+                    elif isinstance(obj, CompTestShip):
+                        obj.update(target=player)
                     else:
                         obj.update()
 
@@ -2187,6 +2292,8 @@ def main():
                 if hasattr(obj, 'draw'):
                     if isinstance(obj, (StaticShip, StaticPlanet, Station)):
                         obj.draw(world_surf, camera, show_highlight=show_highlight)
+                    elif isinstance(obj, CompTestShip):
+                        obj.draw(world_surf, camera, player=player)
                     else:
                         obj.draw(world_surf, camera)
 
@@ -2286,6 +2393,23 @@ def main():
                         for bullet in obj.bullets:
                             bullet.draw(world_surf, camera)
 
+                        # --- ОТЛАДКА: лучи обзора 60° перед истребителем ---
+                        if getattr(obj, "debug_show_view", False) and not obj.is_destroyed:
+                            _draw_destroyer_view_rays(world_surf, obj, camera)
+
+                        # --- ТЕСТОВАЯ ПОЛОСА: от корабля игрока к истребителю ---
+                        # Рисуется, пока игрок «виден» истребителю (цель в поле зрения,
+                        # линия не перекрыта преградой). Иначе полоса не чертится.
+                        if not obj.is_destroyed and not player.is_destroyed:
+                            _visible = getattr(obj, '_target_visible', False)
+                            if _visible:
+                                p_sx = int(player.x - camera.x)
+                                p_sy = int(player.y - camera.y)
+                                d_sx = int(obj.x - camera.x)
+                                d_sy = int(obj.y - camera.y)
+                                pygame.draw.line(world_surf, (255, 100, 100),
+                                                 (p_sx, p_sy), (d_sx, d_sy), 1)
+
             # --- МЕНЮ ОБЛОМКА (голографические кнопки) ---
                     # Отрисовка дронов-ремонтников (ПОСЛЕ всех кораблей, но ДО UI)
             # Отрисовка дронов-ремонтников (ПОСЛЕ всех кораблей, но ДО UI)
@@ -2301,16 +2425,17 @@ def main():
 
             # --- ПЛАВНОЕ ЗАТЕМНЕНИЕ ФОНА, когда открыто меню ---
             # Затемняем только игровой фон (world_surf), UI меню рисует поверх него и остаётся ярким.
+            # Цвет/прозрачность — как в меню паузы (чёрный, 140).
             menu_open = (ship_menu.is_open or wreck_ship_menu.is_open or
                          (ui_active and ui_target_wreck) or repair_menu_active)
-            menu_dim_target = 120 if menu_open else 0
+            menu_dim_target = 140 if menu_open else 0
             if menu_dim_alpha < menu_dim_target:
                 menu_dim_alpha = min(menu_dim_target, menu_dim_alpha + 4)
             else:
                 menu_dim_alpha = max(0, menu_dim_alpha - 4)
             if menu_dim_alpha > 1:
-                dim_surf = pygame.Surface((WORLD_WIDTH, WORLD_HEIGHT), pygame.SRCALPHA)
-                dim_surf.fill((30, 30, 40, int(menu_dim_alpha)))
+                dim_surf = pygame.Surface((camera.width, camera.height), pygame.SRCALPHA)
+                dim_surf.fill((0, 0, 0, int(menu_dim_alpha)))
                 world_surf.blit(dim_surf, (0, 0))
 
             if ui_active and ui_target_wreck:

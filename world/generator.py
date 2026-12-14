@@ -30,6 +30,25 @@ class WorldGenerator:
                     planet_sprite=planet_sprite,
                     station_sprite=station_sprite
                 )
+                # --- ЭСМИНЕЦ ИЗ ЧАСТЕЙ в комнате (0,0) ---
+                # Размещаем на 250 px левее правого края сектора.
+                try:
+                    from game_objects.comp_test_ship import CompTestShip
+                    ship_x = x * ROOM_WIDTH + (ROOM_WIDTH - 250)
+                    ship_y = y * ROOM_HEIGHT + ROOM_HEIGHT // 2
+                    test_ship = CompTestShip(
+                        ship_x, ship_y,
+                        room_left=0, room_top=0,
+                        room_right=ROOM_WIDTH, room_bottom=ROOM_HEIGHT,
+                    )
+                    if test_ship.any_alive():
+                        sector.objects.append(test_ship)
+                        print(f"[TEST-SHIP] Эсминец из частей размещён "
+                              f"в ({int(ship_x)}, {int(ship_y)}) [250 px от правого края]")
+                    else:
+                        print("[WARNING] Эсминец не создан — спрайты не загрузились")
+                except Exception as e:
+                    print(f"[WARNING] Не удалось создать эсминец: {e}")
             else:
                 sector.generate_clustered_field(
                     asteroid_sprites=asteroid_sprites,

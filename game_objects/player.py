@@ -291,7 +291,7 @@ class PlayerShip:
             y=self.y,
             angle=fire_angle,
             speed=12,
-            max_distance=300,
+            max_distance=900,  # дальность выстрела увеличена в 3 раза
             base_velocity=self.velocity
         )
         # Урон пули зависит от целостности вооружения (модуль "weapons")

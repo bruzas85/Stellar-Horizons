@@ -1,0 +1,69 @@
+ХАРАКТЕРИСТИКИ КОРАБЛЕЙ — Stellar Horizons
+==================================================
+=== КОРАБЛЬ ИГРОКА (PlayerShip) ===
+  MAX_HP: 100
+  HP (стартовое, = целостность корпуса): 60
+  MAX_SPEED: 8
+  MAX_ANGULAR_VELOCITY: 3.0
+  TURN_ACCELERATION: 0.2
+  MAX_ENERGY: 100
+  ENERGY_PER_SHOT (config): 10.0
+  ENERGY_REGEN_PER_SEC (config): 5.0
+  MAX_FUEL: 100
+  FUEL_CONSUMPTION_PER_SEC (config): 0.027777777777777776
+  MAX_RESOURCE (вместимость груза): 100
+  COOLDOWN_TIME (мс): 250
+  УРОН ПУЛИ (базовый, Bullet.damage): 10
+  ПУЛИ: дальность: 900
+  ПУЛИ: скорость: 12
+МОДУЛИ (целостность 0..100):
+    - hull: 60
+    - engine: 45
+    - radar: 30
+    - weapons: 70
+    - rockets: 70
+    - cargo: 100
+СВОЙСТВА СТРЕЛЬБЫ:
+    weapon_power (множитель урона): 0.85
+    engine_power (множитель ускорения): 0.725
+    max_speed_mult: 0.78
+    radar_power: 0.5800000000000001
+    cargo_capacity: 1.0
+    get_scan_radius(): 145
+
+=== РАЗВЕДЧИК (ScoutShip) ===
+  MAX_HP: 50
+  HP: 50
+  MAX_SPEED: 6.0
+  MAX_ANGULAR_VELOCITY: 4.0
+  TURN_ACCELERATION: 0.35
+  LOITER_DURATION (мс): 2500
+  OBSTACLE_SCAN_RANGE: 450
+  AVOIDANCE_ANGLE: 60
+  COLLISION_FORCE: 8.0
+  DETECT_RANGE: —
+  VIEW_ANGLE (обзор): —
+
+=== ИСТРЕБИТЕЛЬ (DestroyerShip) ===
+  MAX_HP: 100
+  HP: 100
+  MAX_SPEED: 9.0
+  MAX_ANGULAR_VELOCITY: 2.0
+  TURN_ACCELERATION: 0.03
+  LOITER_DURATION (мс): 1200
+  DETECT_RANGE: 600
+  KEEP_DISTANCE: 200
+  VIEW_ANGLE (обзор, град): 60.0
+  ПУЛИ: скорость: 30
+  ПУЛИ: дальность: 1200
+  ОЧЕРЕДЬ (burst_size): 3
+  ИНТЕРВАЛ В ОЧЕРЕДИ (мс): 80
+  ПЕРЕЗАРЯДКА (мс): 5000
+  ПАТРУЛЬНАЯ СКОРОСТЬ (рысканье): 5.0
+  ПОГОНЯ: прирост скорости/кадр: 0.1
+  ПОГОНЯ: дистанция остановки (px): 250.0
+  ПОГОНЯ: дистанция возобновления (px): 350.0
+  ПОГОНЯ: timeout без цели (мс): 5000
+  COLLISION_FORCE: 14.0
+
+Источник: фактические значения из кода (config.py / game_objects).
