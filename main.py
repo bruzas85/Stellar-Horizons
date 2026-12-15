@@ -234,8 +234,9 @@ def main():
 
     generator = WorldGenerator()
     camera = pygame.Rect(0, 0, WORLD_WIDTH, WORLD_HEIGHT)
-    # Буфер для зум-out: игровая сцена космоса рисуется сюда, затем сжимается в окно
-    world_surf = pygame.Surface((WORLD_WIDTH, WORLD_HEIGHT))
+    # Буфер для зум-out: игровая сцена космоса рисуется сюда, затем сжимается в окно.
+    # Прозрачный фон: звёзды рисуются отдельно на экране (не масштабируются зумом).
+    world_surf = pygame.Surface((WORLD_WIDTH, WORLD_HEIGHT), pygame.SRCALPHA)
     # Приближение/отдаление камеры по клавише Z — плавное.
     # zoom_level: множитель размера буфера (1.0 = вплотную к окну, COSMIC_ZOOM =
     # отдалено). zoom_target — куда плавно стремимся, zoom_in — переключатель.
@@ -316,6 +317,8 @@ def main():
 
     # --- МЕНЮ ДИАГНОСТИКИ/РЕМОНТА КОРАБЛЯ (предистория) ---
     ship_menu = ShipOverviewMenu()
+    # Время (мс), когда было показано сообщение о запрете меню в режиме zoom.
+    zoom_block_msg_time = 0
     # --- СХЕМА ОБЛОМКА: отдельный экземпляр меню со схемой осколка (после сканирования) ---
     wreck_ship_menu = ShipOverviewMenu()
 
@@ -1688,11 +1691,16 @@ def main():
                         elif not ship_menu.is_open and e_pressed:
                             # В опасном секторе (враги, страж, амёбы рядом) меню ремонта недоступно
                             if not sector_is_dangerous():
-                                ship_menu.open(
-                                    player,
-                                    (player.x - camera.x, player.y - camera.y)
-                                )
-                                print("[SHIP] Открыта диагностика корабля")
+                                # В режиме zoom (камера приближена) меню ремонта корабля запрещено.
+                                if zoom_in:
+                                    zoom_block_msg_time = pygame.time.get_ticks()
+                                    print("[SHIP] Меню диагностики запрещено в режиме zoom")
+                                else:
+                                    ship_menu.open(
+                                        player,
+                                        (player.x - camera.x, player.y - camera.y)
+                                    )
+                                    print("[SHIP] Открыта диагностика корабля")
 
         # Лазер добычи держится на сбираемом объекте, пока идёт автономный сбор
         # (запущен по однократному нажатию E). Без этого белая линия пропала бы.
@@ -2272,7 +2280,7 @@ def main():
             vw = max(CAMERA_WIDTH, int(round(CAMERA_WIDTH * zoom_level)))
             vh = max(CAMERA_HEIGHT, int(round(CAMERA_HEIGHT * zoom_level)))
             if world_surf.get_size() != (vw, vh):
-                world_surf = pygame.Surface((vw, vh))
+                world_surf = pygame.Surface((vw, vh), pygame.SRCALPHA)
             camera.width = vw
             camera.height = vh
         else:
@@ -2280,7 +2288,7 @@ def main():
             vw = max(CAMERA_WIDTH, int(round(CAMERA_WIDTH * zoom_target)))
             vh = max(CAMERA_HEIGHT, int(round(CAMERA_HEIGHT * zoom_target)))
             if world_surf.get_size() != (vw, vh):
-                world_surf = pygame.Surface((vw, vh))
+                world_surf = pygame.Surface((vw, vh), pygame.SRCALPHA)
                 camera.width, camera.height = vw, vh
 
         # Движение камеры
@@ -2301,19 +2309,14 @@ def main():
             # Игровая сцена космоса рисуется в увеличенный буфер (зум out),
             # затем сжимается в окно ниже в финальном блоке. Размер буфера и
             # camera уже выставлен блоком плавного зума выше (перед движением).
-            world_surf.fill((0, 0, 20))
+            # Прозрачный фон: звёзды рисуются отдельно на финальном экране (не
+            # масштабируются зумом и не «уезжают», оставаясь фоном бесконечности).
 
-            # Параллакс звёзд
-            if backgrounds and "stars" in backgrounds:
-                stars = backgrounds["stars"]
-                w, h = stars.get_size()
-                speed = 0.4
-                offset_x = -int(camera.x * speed)
-                offset_y = -int(camera.y * speed)
-
-                for x in range(-1, 2):
-                    for y in range(-1, 2):
-                        world_surf.blit(stars, (offset_x + x * w, offset_y + y * h))
+            # Очищаем буфер ПРОЗРАЧНЫМ цветом каждый кадр, иначе на прозрачном
+            # SRCALPHA-поверх невычищенный предыдущий кадр «наслаивается» и
+            # движущиеся объекты оставляют шлейфы. Звёзды поверх не пишутся —
+            # их рисуют на финальном экране после сжатия буфера.
+            world_surf.fill((0, 0, 0, 0))
 
             all_objects = []
             if current_sector:
@@ -2612,6 +2615,25 @@ def main():
             # --- СЖАТИЕ ЗУМ-БУФЕРА В ОКНО (отдаление камеры в COSMIC_ZOOM раз) ---
             # Буфер world_surf пересоздаётся каждый кадр в начале ветки else;
             # локальная scaled_view не перетирает постоянный буфер.
+
+            # Звёздный фон рисуем на финальный экран (не масштабируем под zoom):
+            # они остаются фоном бесконечности — не двигаются и не приближаются
+            # при нажатии Z. Пустые места мира прозрачны, поэтому звёзды видно.
+            screen.fill((0, 0, 20))
+            if backgrounds and "stars" in backgrounds:
+                stars = backgrounds["stars"]
+                w, h = stars.get_size()
+                # Очень медленный параллакс: звёзды почти неподвижны при zoom и
+                # лишь чуть-чуть дрейфуют от движения корабля по миру (мир огромен).
+                # Привязка к мировой координате игрока, а не к camera — zoom на неё
+                # не влияет.
+                spd = 0.02
+                px = -int((player.x % w) * spd)
+                py = -int((player.y % h) * spd)
+                for bx in range(-1, CAMERA_WIDTH // w + 2):
+                    for by in range(-1, CAMERA_HEIGHT // h + 2):
+                        screen.blit(stars, (px + bx * w, py + by * h))
+
             scaled_view = pygame.transform.smoothscale(world_surf, (CAMERA_WIDTH, CAMERA_HEIGHT))
             screen.blit(scaled_view, (0, 0))
 
@@ -2695,6 +2717,25 @@ def main():
         )
         text_surf = font_debug.render(info_text, True, (255, 255, 255))
         screen.blit(text_surf, (10, 10))
+
+        # --- ИНФОРМАЦИОННОЕ СООБЩЕНИЕ: меню ремонта запрещено в режиме zoom ---
+        if zoom_block_msg_time:
+            elapsed = pygame.time.get_ticks() - zoom_block_msg_time
+            if elapsed < 2500:
+                zoom_msg_font = pygame.font.SysFont("consolas", 18, bold=True)
+                zoom_msg = zoom_msg_font.render(
+                    "МЕНЮ РЕМОНТА НЕДОСТУПНО В РЕЖИМЕ ZOOM (нажмите Z отдаления)",
+                    True, (255, 200, 80))
+                zoom_msg_rect = zoom_msg.get_rect(
+                    center=(CAMERA_WIDTH // 2, 20 + zoom_msg.get_height() // 2))
+                # Подложка для читаемости поверх фона.
+                bg = pygame.Surface((zoom_msg_rect.width + 24, zoom_msg_rect.height + 10),
+                                    pygame.SRCALPHA)
+                bg.fill((0, 0, 0, 150))
+                screen.blit(bg, (zoom_msg_rect.x - 12, zoom_msg_rect.y - 5))
+                screen.blit(zoom_msg, zoom_msg_rect)
+            else:
+                zoom_block_msg_time = 0
 
         # # Визуализация границ комнат (для отладки)
         # if not player.on_planet_surface:
