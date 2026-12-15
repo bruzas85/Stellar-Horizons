@@ -242,7 +242,7 @@ def main():
     zoom_level = float(COSMIC_ZOOM)
     zoom_target = float(COSMIC_ZOOM)
     zoom_in = False
-    zoom_speed = 0.015     # скорость плавной анимации зума за кадр (плавно)
+    zoom_speed = 0.008     # скорость плавной анимации зума за кадр (плавно)
     fire_rocket = False
     rockets = []
     debris_list = []
@@ -983,6 +983,54 @@ def main():
                 if math.hypot(w.x - player.x, w.y - player.y) <= 600:
                     return True
         return False
+
+    def _relocate_enemies_between_sectors(gen, cur_room_x, cur_room_y):
+        """Переносит разведчиков/истребителей между секторами.
+
+        Если враг (преследующий игрока) вышел за границы своего родного сектора,
+        но числится в objects старого сектора, добавляем его в objects того
+        сектора, где он физически сейчас, и убираем из остальных. Так он не
+        исчезает при переходе игрока через границу."""
+        if not gen or not hasattr(gen, 'sectors'):
+            return
+        sectors = gen.sectors
+        # 1. Собрать всех живых врагов из всех сгенерированных секторов.
+        enemies = []
+        for sec in sectors.values():
+            if not getattr(sec, 'objects', None):
+                continue
+            for obj in sec.objects:
+                if isinstance(obj, (ScoutShip, DestroyerShip)) and not getattr(obj, 'is_destroyed', False):
+                    enemies.append(obj)
+        if not enemies:
+            return
+        # 2. Для каждого — определить сектор по координатам и переставить.
+        for e in enemies:
+            erx = int(e.x // ROOM_WIDTH)
+            ery = int(e.y // ROOM_HEIGHT)
+            if erx == cur_room_x and ery == cur_room_y:
+                # Уже в текущем секторе игрока — убеждаемся, что враг в его objects.
+                if current_sector and e not in current_sector.objects:
+                    current_sector.objects.append(e)
+                    # Убираем из других секторов (кроме текущего).
+                    for sec in sectors.values():
+                        if sec is not current_sector and e in sec.objects:
+                            sec.objects.remove(e)
+                # Обновим ссылку на сектор врага.
+                e.set_sector(current_sector)
+            else:
+                # Враг в другом секторе: переносим в тот, где он физически.
+                key = (erx, ery)
+                dest = sectors.get(key)
+                if dest is not None and e not in dest.objects:
+                    dest.objects.append(e)
+                    # Убираем из остальных секторов.
+                    for sec in sectors.values():
+                        if sec is not dest and e in sec.objects:
+                            sec.objects.remove(e)
+                    e.set_sector(dest)
+            # Примечание: room_left/right/top/bottom (родной дом врага) НЕ меняем,
+            # чтобы по окончании преследования он вернулся в свой сектор.
 
 # --- ОПАСНЫЙ СЕКТОР: меню ремонта/диагностики недоступно, если рядом враги или амёбы ---
     def sector_is_dangerous():
@@ -1737,6 +1785,12 @@ def main():
             current_sector = generator.get_sector(room_x, room_y, asteroid_sprites, wreck_sprite=wreck_sprite,
                                                   planet_sprite=planet_sprite, station_sprite=station_sprite)
 
+            # --- ПЕРЕНОС ПРЕСЛЕДУЮЩИХ ВРАГОВ МЕЖДУ СЕКТОРАМИ ---
+            # Если разведчик/истребитель покинул свой родной сектор (преследует
+            # игрока за границей), переносим его в objects сектора, где он сейчас
+            # физически находится, чтобы он не исчезал при переходе игрока.
+            _relocate_enemies_between_sectors(generator, room_x, room_y)
+
             # --- КАРАВАН ТРАНСПОРТНИКОВ В СЕКТОРЕ (-2, -2) ---
             # Появляется, когда игрок входит в сектор.
             if room_x == -2 and room_y == -2 and not convoy_spawned and not player.on_planet_surface:
@@ -2394,6 +2448,22 @@ def main():
                             bullet.draw(world_surf, camera)
 
                         # --- МЕНЮ ОБЛОМКА (голографические кнопки) ---
+
+            # --- ПУЛИ ЭСМИНЦА (CompTestShip) ---
+            if not paused:
+                for obj in all_objects:
+                    if not isinstance(obj, CompTestShip) or obj.is_destroyed:
+                        continue
+                    obj.update_bullets()
+                    for bullet in obj.bullets[:]:
+                        if bullet.rect.colliderect(player.rect):
+                            player.take_damage(
+                                bullet.damage,
+                                attacker_pos=(bullet.x, bullet.y),
+                                attack_dir=(-bullet.velocity.x, -bullet.velocity.y))
+                            if bullet in obj.bullets:
+                                obj.bullets.remove(bullet)
+                    obj.draw_bullets(world_surf, camera)
                     # Отрисовка дронов-ремонтников (ПОСЛЕ всех кораблей, но ДО UI)
             # Отрисовка дронов-ремонтников (ПОСЛЕ всех кораблей, но ДО UI)
             for rd in repair_drones:

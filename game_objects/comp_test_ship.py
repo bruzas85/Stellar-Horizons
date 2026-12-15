@@ -28,6 +28,8 @@ import random
 import math
 import pygame
 
+from game_objects.bullet import Bullet
+
 _BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _ASSETS = os.path.join(_BASE, "assets", "destroyer")
 
@@ -102,7 +104,55 @@ MARGIN = 350              # отступ от краёв комнаты при �
 # --- Орудие (destroyer_weapon_00) ---
 TURRET_AFT_OFFSET = 14.0  # смещение точки вращения пушки по -X (к корме) от центра
 TURRET_TRACK_DIST = 900.0  # дистанция, на которой пушка следит за игроком
-TURRET_TURN_SPEED = 3.0    # скорость поворота пушки к цели (град/кадр)
+TURRET_TURN_SPEED = 0.8    # скорость поворота пушки к цели (град/кадр) — замедлено
+
+# --- Стрельба эсминца ---
+FIRE_RANGE = 500.0        # дистанция, ближе которой эсминец начинает стрелять
+FIRE_INTERVAL = 2000.0    # один выстрел в 2 секунды (мс)
+FIRE_SPEED = 15.0         # скорость выстрела
+FIRE_MAX_DIST = 1600.0    # дальность выстрела
+AIM_TOLERANCE = 8.0       # допуск нацеленности орудия на игрока (градусы)
+# Спрайты выстрела (анимация из нескольких кадров)
+SHOT_SPRITE_DIR = os.path.join(_BASE, "assets", "ships", "debris")
+SHOT_SPRITE_FILES = ["pulse_shot_mod01_00.png", "pulse_shot_mod01_01.png",
+                     "pulse_shot_mod01_02.png", "pulse_shot_mod01_03.png"]
+
+# --- Свечение двигателя (анимация) ---
+GLOW_SPRITE_FILES = ["engine_glow_00.png", "engine_glow_01.png",
+                     "engine_glow_02.png", "engine_glow_03.png"]
+GLOW_FRAME_MS = 120.0       # мс на кадр анимации свечения
+# Локальное смещение свечения от центра корабля (к корме, нос = +X).
+GLOW_OFFSET = (-48.0, 0.0)
+# Дополнительный сдвиг свечения «влево» (в локальных координатах, т.е. -X).
+GLOW_SHIFT_X = -14.0
+
+
+def _load_glow_sprites():
+    """Загружает спрайты свечения двигателя engine_glow.
+
+    Каждый кадр поворачивается на 90° по часовой стрелке, чтобы свечение
+    совпадало с ориентацией частей корабля (те тоже повёрнуты на -90°)."""
+    frames = []
+    for fname in GLOW_SPRITE_FILES:
+        path = os.path.join(SHOT_SPRITE_DIR, fname)
+        try:
+            img = pygame.image.load(path).convert_alpha()
+            frames.append(pygame.transform.rotate(img, -90))
+        except Exception:
+            frames.append(None)
+    return frames
+
+
+def _load_shot_sprites():
+    """Загружает спрайты выстрела pulse_shot (для анимации)."""
+    frames = []
+    for fname in SHOT_SPRITE_FILES:
+        path = os.path.join(SHOT_SPRITE_DIR, fname)
+        try:
+            frames.append(pygame.image.load(path).convert_alpha())
+        except Exception:
+            frames.append(None)
+    return frames
 
 
 def _load_part_sprites():
@@ -134,6 +184,7 @@ class CompTestShip:
         self.x = float(x)
         self.y = float(y)
         self.angle = 0.0
+        self.velocity = pygame.math.Vector2(0, 0)
         # Границы движения (комната сектора)
         self.room_left = room_left
         self.room_top = room_top
@@ -188,6 +239,18 @@ class CompTestShip:
         self.turret_angle = self.angle
         self.last_player_x = None
         self.last_player_y = None
+
+        # --- Выстрелы эсминца ---
+        self.shot_sprites = _load_shot_sprites()
+        self.bullets = []
+        self.last_fire_time = 0
+        self.next_shot_frame = 0
+
+        # --- Свечение двигателя ---
+        self.glow_sprites = _load_glow_sprites()
+        self.glow_index = 0
+        self.glow_anim_timer = 0
+        self._glow_offsets = []
 
         # --- Патрулирование ---
         self.target_x = None
@@ -280,6 +343,14 @@ class CompTestShip:
         if self.is_destroyed:
             return
 
+        # --- Анимация свечения двигателя ---
+        frames = [f for f in self.glow_sprites if f is not None]
+        if frames:
+            self.glow_anim_timer += 1
+            if self.glow_anim_timer >= GLOW_FRAME_MS / 16.0:
+                self.glow_anim_timer = 0
+                self.glow_index = (self.glow_index + 1) % len(frames)
+
         # --- ОРУДИЕ: следим за игроком при его приближении ---
         # Корабль движется носом по self.angle; пушка вращается к игроку вокруг
         # оси, смещённой на TURRET_AFT_OFFSET пикселей по -X (к корме).
@@ -287,6 +358,27 @@ class CompTestShip:
             self.last_player_x = getattr(target, 'x', None)
             self.last_player_y = getattr(target, 'y', None)
         self._update_turret()
+
+        # --- СТРЕЛЬБА по игроку ---
+        # Если игрок ближе FIRE_RANGE и пушка нацелена на него — один выстрел
+        # каждые FIRE_INTERVAL мс.
+        if self.last_player_x is not None and self.last_player_y is not None:
+            pdx = self.last_player_x - self.x
+            pdy = self.last_player_y - self.y
+            pdist = math.hypot(pdx, pdy)
+            if pdist < FIRE_RANGE:
+                # Угол на игрока и текущий угол пушки
+                aim = math.degrees(math.atan2(pdy, pdx))
+                diff = aim - self.turret_angle
+                while diff > 180:
+                    diff -= 360
+                while diff < -180:
+                    diff += 360
+                if abs(diff) <= AIM_TOLERANCE:
+                    now = pygame.time.get_ticks()
+                    if now - self.last_fire_time >= FIRE_INTERVAL:
+                        self.last_fire_time = now
+                        self._fire_bullet(aim)
 
         # --- ДВИЖЕНИЕ по сектору (патрулирование) ---
         # Рубка command_cabin — главная часть, задаёт позицию и курс корабля.
@@ -386,6 +478,39 @@ class CompTestShip:
         else:
             self.turret_angle = angle
 
+    def _fire_bullet(self, aim_angle):
+        """Создаёт выстрел из орудия эсминца в направлении aim_angle."""
+        # Позиция вылета — ось/дуло пушки (позиция поворота орудия).
+        ox, oy = self._turret_pivot_world()
+        bullet = Bullet(
+            x=ox,
+            y=oy,
+            angle=aim_angle,
+            speed=FIRE_SPEED,
+            max_distance=FIRE_MAX_DIST,
+            base_velocity=self.velocity if hasattr(self, 'velocity') else None,
+        )
+        bullet.damage = 10
+        # Выбираем спрайт выстрела (анимация по циклическому кадру)
+        frames = [f for f in self.shot_sprites if f is not None]
+        if frames:
+            sprite = frames[self.next_shot_frame % len(frames)]
+            bullet.set_sprite(sprite)
+            self.next_shot_frame += 1
+        self.bullets.append(bullet)
+
+    def update_bullets(self):
+        """Обновляет пули эсминца и убирает пролетевшие/неактивные."""
+        for b in self.bullets[:]:
+            b.update()
+            if not b.is_active():
+                self.bullets.remove(b)
+
+    def draw_bullets(self, surface, camera):
+        """Рисует все пули эсминца."""
+        for b in self.bullets:
+            b.draw(surface, camera)
+
     def _current_sprite(self, key):
         """Возвращает спрайт модуля по текущему HP (нужная стадия разрушения)."""
         frames = self.sprites.get(key)
@@ -408,6 +533,38 @@ class CompTestShip:
         # stage 0 -> целый спрайт (index 0); урон 20 -> index 1 и т.д.
         idx = min(stage, len(frames) - 1)
         return frames[idx]
+
+    def _glow_offset(self, idx):
+        """Смещение центра свечения (альфа-bbox) кадра относительно центра кадра.
+
+        В engine_glow спрайтах свечение не отцентрировано — прижато к краю.
+        Возвращает (ox, oy), на которое надо сдвинуть центр кадра, чтобы само
+        свечение встало в запрошенную точку. Кэшируется по индексу кадра."""
+        frames = [f for f in self.glow_sprites if f is not None]
+        if not frames:
+            return (0, 0)
+        idx = idx % len(frames)
+        if idx < len(self._glow_offsets):
+            return self._glow_offsets[idx]
+        self._glow_offsets = [(0, 0)] * len(frames)
+        for i, img in enumerate(frames):
+            try:
+                w, h = img.get_size()
+                amin, amin2, amax, amax2 = w, h, -1, -1
+                for y in range(h):
+                    for x in range(w):
+                        if img.get_at((x, y)).a > 10:
+                            if x < amin: amin = x
+                            if x > amax: amax = x
+                            if y < amin2: amin2 = y
+                            if y > amax2: amax2 = y
+                if amax >= amin and amax2 >= amin2:
+                    cx = (amin + amax) / 2.0
+                    cy = (amin2 + amax2) / 2.0
+                    self._glow_offsets[i] = (cx - w / 2.0, cy - h / 2.0)
+            except Exception:
+                pass
+        return self._glow_offsets[idx]
 
     def _refresh_part_rects(self):
         """Обновляет мировые прямоугольники частей по текущему центру и углу.
@@ -441,6 +598,37 @@ class CompTestShip:
         cx = int(self.x - camera.x)
         cy = int(self.y - camera.y)
 
+        # --- СВЕЧЕНИЕ ДВИГАТЕЛЯ (нижний слой — рисуется ПОД частями корабля) ---
+        glow_frames = [f for f in self.glow_sprites if f is not None]
+        if glow_frames:
+            glow = glow_frames[self.glow_index % len(glow_frames)]
+            # Позиция свечения: берём центр двигателя из local_rect (если модуль
+            # жив), иначе отступаем от центра корабля на GLOW_OFFSET к корме.
+            # Локально корма = -X (нос вправо), за поворот на self.angle свечение
+            # следует за кормой корабля.
+            engine = self.parts.get("engine")
+            if engine is not None and engine["alive"] and engine["local_rect"].width > 0:
+                lux = engine["local_rect"].centerx
+                luy = engine["local_rect"].centery
+            else:
+                lux, luy = GLOW_OFFSET
+            # Дополнительный сдвиг свечения на 14px левее (локально -X), с учётом
+            # поворота корабля.
+            lux += GLOW_SHIFT_X
+            gx = self.x + lux * cos_a - luy * sin_a
+            gy = self.y + lux * sin_a + luy * cos_a
+            # Поворачиваем свечение так же, как части корабля (-self.angle);
+            # центр кадра ставим так, чтобы само свечение встало в позицию двигателя.
+            srot = pygame.transform.rotate(glow, -self.angle)
+            ox, oy = self._glow_offset(self.glow_index)
+            r_ox = ox * cos_a - oy * sin_a
+            r_oy = ox * sin_a + oy * cos_a
+            grect = srot.get_rect(center=(
+                int(gx - camera.x - r_ox),
+                int(gy - camera.y - r_oy),
+            ))
+            surface.blit(srot, grect)
+
         # Рисуем все части, кроме пушки (пушка идёт отдельным слоем сверху)
         for key, part in self.parts.items():
             if not part["alive"] or key == "weapon":
@@ -465,7 +653,7 @@ class CompTestShip:
                     rect = rot.get_rect(center=(int(sx), int(sy)))
                     surface.blit(rot, rect)
 
-    # Отладка: рисуем повёрнутые оболочки коллизий (для каждой живой части)
+        # Отладка: рисуем повёрнутые оболочки коллизий (для каждой живой части)
         if SHOW_TEST_SHIP_HITBOXES:
             rad = math.radians(self.angle)
             cos_a = math.cos(rad)

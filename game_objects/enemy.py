@@ -45,6 +45,8 @@ class ScoutShip:
         self.physics_active = True
         self.destroyed_sprite = None
         self.combat_target = None
+        # Возврат на родину: True, пока враг летит обратно в свой сектор.
+        self.returning_home = False
 
         # HP-бар (появляется при уроне и плавно затухает, как у амёбы)
         self.hp_bar_alpha = 0
@@ -227,6 +229,11 @@ class ScoutShip:
         # Затухание HP-бара
         self._fade_hp_bar()
 
+        # Возврат на родину: враг летит обратно в свой родной сектор.
+        if self.returning_home:
+            self._update_return_home()
+            return
+
         # Преследование: разведчик атакует, если игрок выстрелил по нему
         if self.pursue_target is not None:
             self._update_pursue()
@@ -338,6 +345,7 @@ class ScoutShip:
         if target is None or getattr(target, 'is_destroyed', False):
             self.pursue_target = None
             self.state = 'PICK_NEW'
+            self.start_return_home()
             return
 
         now = pygame.time.get_ticks()
@@ -345,11 +353,13 @@ class ScoutShip:
         dy = target.y - self.y
         dist = math.hypot(dx, dy)
 
-        # Цель далеко и долго не видна — прекращаем преследование
+        # Цель далеко и долго не видна — прекращаем преследование:
+        # разворачиваемся и возвращаемся в родной сектор.
         if dist > self.detect_range * 1.5:
             if now - self.pursue_last_seen > self.pursue_lost_after:
                 self.pursue_target = None
                 self.state = 'PICK_NEW'
+                self.start_return_home()
                 return
         else:
             self.pursue_last_seen = now
@@ -377,8 +387,12 @@ class ScoutShip:
         # Движение
         self.x += self.velocity.x
         self.y += self.velocity.y
-        self.x = max(self.room_left, min(self.x, self.room_right))
-        self.y = max(self.room_top, min(self.y, self.room_bottom))
+        # В погоне разведчик может вылетать за пределы родного сектора, следуя
+        # за игроком. Ограничиваем лишь очень широкими рамками (мировой границей),
+        # чтобы при сбоях он не улетел в бесконечность.
+        max_world = 100000
+        self.x = max(-max_world, min(self.x, max_world))
+        self.y = max(-max_world, min(self.y, max_world))
 
         # Отскоки от астероидов
         if self.sector is not None and hasattr(self.sector, 'asteroids'):
@@ -388,6 +402,78 @@ class ScoutShip:
                 if getattr(ast, 'marked_for_removal', False):
                     continue
                 if scout_rect.colliderect(ast.rect):
+                    self.velocity = pygame.math.Vector2(0, 0)
+                    self.is_thrusting = False
+                    self.apply_impulse_to(ast, self.collision_force)
+                    break
+
+        self.angle += self.angular_velocity
+        if self.angle > 360:
+            self.angle -= 360
+        elif self.angle < 0:
+            self.angle += 360
+
+        self._update_animation()
+        self._update_rect()
+
+    def start_return_home(self):
+        """Начинает возврат врага в родной сектор, если он за его пределами."""
+        # Если враг уже внутри родной комнаты — просто переходим в патруль.
+        if (self.room_left <= self.x <= self.room_right and
+                self.room_top <= self.y <= self.room_bottom):
+            self.returning_home = False
+            self.state = 'PICK_NEW'
+            return
+        self.returning_home = True
+        # Точка возврата — центр родного сектора.
+        self.home_center_x = (self.room_left + self.room_right) / 2.0
+        self.home_center_y = (self.room_top + self.room_bottom) / 2.0
+
+    def _update_return_home(self):
+        """Летит обратно в центр родного сектора; по прибытии — патруль."""
+        hx = getattr(self, 'home_center_x', None)
+        hy = getattr(self, 'home_center_y', None)
+        if hx is None or hy is None:
+            self.start_return_home()
+            return
+
+        dx = hx - self.x
+        dy = hy - self.y
+        dist = math.hypot(dx, dy)
+
+        # Прибыли в родной сектор — переходим в обычный патруль.
+        if dist <= 80:
+            self.returning_home = False
+            self.state = 'PICK_NEW'
+            return
+
+        # Поворачиваемся и летим домой на полной скорости.
+        target_angle = math.degrees(math.atan2(dy, dx))
+        self._check_obstacles_ahead()
+        self.rotate_towards(target_angle + self.avoidance_angle)
+        rad = math.radians(self.angle)
+        self.velocity += pygame.math.Vector2(math.cos(rad), math.sin(rad)) * SHIP_ACCELERATION
+        if self.velocity.length() > self.max_speed:
+            self.velocity.scale_to_length(self.max_speed)
+        self.is_thrusting = True
+
+        # Трение
+        self.velocity *= SHIP_FRICTION
+        self.angular_velocity *= 0.95
+        if abs(self.angular_velocity) < 0.01:
+            self.angular_velocity = 0.0
+
+        self.x += self.velocity.x
+        self.y += self.velocity.y
+
+        # Отскоки от астероидов
+        if self.sector is not None and hasattr(self.sector, 'asteroids'):
+            r = pygame.Rect(0, 0, self.rect.width, self.rect.height)
+            r.center = (int(self.x), int(self.y))
+            for ast in self.sector.asteroids:
+                if getattr(ast, 'marked_for_removal', False):
+                    continue
+                if r.colliderect(ast.rect):
                     self.velocity = pygame.math.Vector2(0, 0)
                     self.is_thrusting = False
                     self.apply_impulse_to(ast, self.collision_force)
@@ -1020,6 +1106,11 @@ class DestroyerShip(ScoutShip):
             return
         now = pygame.time.get_ticks()
 
+        # Возврат на родину: враг летит обратно в свой родной сектор.
+        if self.returning_home:
+            self._update_return_home()
+            return
+
         # Обнаружение цели (видимость в текущем конусе обзора)
         target_in_view = self._target_in_view(target)
 
@@ -1047,10 +1138,20 @@ class DestroyerShip(ScoutShip):
             self.pursuit_state = "CIRCLE"
             self.circle_center = self._nearest_blocker_center(self.pursuit_target, now)
 
-        # Если цель пропала из виду на 10 сек — угол обзора 60° и рысканье
+        # Если цель пропала из виду на 10 сек — угол обзора 60° и уход.
+        # НО: пока цель физически близко (преследование при пересечении границы
+        # сектора), не бросаем погоню — иначе смена self.sector заставляет
+        # _line_of_sight_blocked видеть «новые» препятствия и сбрасывает погоню.
         if self.pursuit_state in ("CHASE", "CIRCLE"):
-            if not target_in_view and now - self.last_seen_time > self.lost_timeout:
+            target_p = self.pursuit_target
+            far_away = True
+            if target_p is not None and hasattr(target_p, 'x'):
+                far_away = (math.hypot(target_p.x - self.x,
+                                       target_p.y - self.y) > self.detect_range * 1.5)
+            if far_away and not target_in_view and now - self.last_seen_time > self.lost_timeout:
                 self._start_loiter()
+                # Враг из своего сектора — возвращаемся на родину.
+                self.start_return_home()
 
         # Преследуем цель напрямую
         if self.pursuit_state == "CHASE" and pursuing:
@@ -1175,6 +1276,7 @@ class DestroyerShip(ScoutShip):
         target = self.pursuit_target
         if target is None or getattr(target, 'is_destroyed', False):
             self._start_loiter()
+            self.start_return_home()
             return
 
         dx = target.x - self.x
@@ -1185,6 +1287,7 @@ class DestroyerShip(ScoutShip):
         # Если цель залетела в пучок астероидов — прерываем преследование (рыскаем)
         if self._point_in_asteroid_cluster(target.x, target.y):
             self._start_loiter()
+            self.start_return_home()
             return
 
         # Поворачиваем нос к цели (для стрельбы/внешнего вида)
@@ -1216,8 +1319,11 @@ class DestroyerShip(ScoutShip):
         # Движение
         self.x += self.velocity.x
         self.y += self.velocity.y
-        self.x = max(self.room_left, min(self.x, self.room_right))
-        self.y = max(self.room_top, min(self.y, self.room_bottom))
+        # В погоне истребитель следует за игроком и может вылетать за границы
+        # своего сектора; ограничиваем лишь очень широкой мировой рамкой.
+        max_world = 100000
+        self.x = max(-max_world, min(self.x, max_world))
+        self.y = max(-max_world, min(self.y, max_world))
         self.angle += self.angular_velocity
         if self.angle > 360:
             self.angle -= 360
