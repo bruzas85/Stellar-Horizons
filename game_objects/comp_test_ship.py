@@ -13,7 +13,7 @@
 #
 # Все спрайты одного разрешения и уже лежат на своих местах: сборка рисует
 # их с общим центром (смещения не нужны). Порядок наложения подобран так,
-# что результат совпадает с эталоном assets/destroyer/destroyer_repair.png.
+# что результат совпадает с эталоном из assets/ships/class_3 (destroyer_128px_idle).
 #
 # Движение: эсминец патрулирует по своей комнате — выбирает точку, летит к ней
 # по прямой со средней скоростью, поворачиваясь носом (всей сборкой) по курсу;
@@ -31,7 +31,7 @@ import pygame
 from game_objects.bullet import Bullet
 
 _BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_ASSETS = os.path.join(_BASE, "assets", "destroyer")
+_ASSETS = os.path.join(_BASE, "assets", "ships", "class_3")
 
 # Порядок частей и файлы спрайтов (порядок = порядок отрисовки: от нижнего
 # слоя к верхнему).
@@ -92,6 +92,21 @@ PART_HITBOX_COLORS = {
     "weapon": (255, 60, 60),
 }
 
+# --- ПРОЧНОСТЬ МОДУЛЕЙ (тестовая логика эсминца) ---
+# Броня (engine_armor, front_*/side_armor) — 100 HP.
+# Корпус/двигатель/рубка (hull, engine, command_cabin) — 50 HP.
+MODULE_HP = {
+    "hull": 50.0,
+    "engine": 50.0,
+    "engine_armor": 100.0,
+    "front_left_armor": 100.0,
+    "front_right_armor": 100.0,
+    "left_side_armor": 100.0,
+    "right_side_armor": 100.0,
+    "command_cabin": 50.0,
+    "weapon": 30.0,
+}
+
 # Глобальный флаг показа оболочек коллизий (включается для тестирования)
 SHOW_TEST_SHIP_HITBOXES = False
 
@@ -105,15 +120,20 @@ MARGIN = 350              # отступ от краёв комнаты при �
 TURRET_AFT_OFFSET = 14.0  # смещение точки вращения пушки по -X (к корме) от центра
 TURRET_TRACK_DIST = 900.0  # дистанция, на которой пушка следит за игроком
 TURRET_TURN_SPEED = 0.8    # скорость поворота пушки к цели (град/кадр) — замедлено
+# Линия направления орудия: длина (px) и цвет по умолчанию (голубоватый).
+TURRET_AIM_LINE_LEN = 700.0
+# Тонкая линия 1px, полупрозрачная (RGBA) — менее яркая.
+TURRET_AIM_LINE_COLOR = (140, 220, 255, 110)      # голубоватый, полупрозрачный
+TURRET_AIM_LINE_COLOR_HIT = (255, 120, 120, 110)  # красноватый при наведении на игрока
 
 # --- Стрельба эсминца ---
 FIRE_RANGE = 500.0        # дистанция, ближе которой эсминец начинает стрелять
 FIRE_INTERVAL = 2000.0    # один выстрел в 2 секунды (мс)
-FIRE_SPEED = 15.0         # скорость выстрела
+FIRE_SPEED = 22.5         # скорость выстрела (в 1.5 раза быстрее)
 FIRE_MAX_DIST = 1600.0    # дальность выстрела
 AIM_TOLERANCE = 8.0       # допуск нацеленности орудия на игрока (градусы)
 # Спрайты выстрела (анимация из нескольких кадров)
-SHOT_SPRITE_DIR = os.path.join(_BASE, "assets", "ships", "debris")
+SHOT_SPRITE_DIR = os.path.join(_BASE, "assets", "ships", "class_3")
 SHOT_SPRITE_FILES = ["pulse_shot_mod01_00.png", "pulse_shot_mod01_01.png",
                      "pulse_shot_mod01_02.png", "pulse_shot_mod01_03.png"]
 
@@ -125,6 +145,21 @@ GLOW_FRAME_MS = 120.0       # мс на кадр анимации свечени
 GLOW_OFFSET = (-48.0, 0.0)
 # Дополнительный сдвиг свечения «влево» (в локальных координатах, т.е. -X).
 GLOW_SHIFT_X = -14.0
+
+# --- Шлейф движения эсминца (по образцу ракеты, но слабее свечения) ---
+# Спрайт шлейфа — engine_glow_02 (индекс 2 в GLOW_SPRITE_FILES): он по
+# координатам полностью соответствует остальным частям Эсминца.
+TRAIL_GLOW_INDEX = 2
+TRAIL_MAX_LEN = 72           # длина хвоста в сегментах (в 2 раза длиннее)
+TRAIL_FADE_STEP = 4          # шаг затухания прозрачности (меньше = длиннее видимый хвост)
+TRAIL_MAX_ALPHA = 150        # стартовая прозрачность шлейфа (слабее свечения ракеты)
+TRAIL_START_SCALE = 0.9      # старт: 90% от оригинала engine_glow
+TRAIL_END_SCALE = 0.3        # конец: 30% от оригинала
+# Вынос точки выброса шлейфа за край свечения двигателя (локально в корму),
+# чтобы шлейф был виден с края двигателя, а не прятался под корпусом.
+TRAIL_FAR = 28.0
+# Дополнительный сдвиг точки выброса шлейфа на 10px К центру корабля.
+TRAIL_TO_CENTER = 10.0
 
 
 def _load_glow_sprites():
@@ -229,7 +264,8 @@ class CompTestShip:
                                  world_rect.centery - self.y)
             self.parts[key] = {"alive": True, "rect": world_rect,
                                "local_rect": local_rect,
-                               "hp": 100.0, "max_hp": 100.0}
+                               "hp": MODULE_HP.get(key, 100.0),
+                               "max_hp": MODULE_HP.get(key, 100.0)}
 
         self.is_destroyed = False
 
@@ -251,6 +287,9 @@ class CompTestShip:
         self.glow_index = 0
         self.glow_anim_timer = 0
         self._glow_offsets = []
+
+        # --- Шлейф двигателя (при движении) ---
+        self.trail = []  # (x, y, angle, age)
 
         # --- Патрулирование ---
         self.target_x = None
@@ -328,16 +367,88 @@ class CompTestShip:
             if not part["alive"]:
                 continue
             if part["local_rect"].collidepoint(rel_x, rel_y):
-                part["hp"] = max(0.0, part["hp"] - dmg)
+                # --- ОЧЕРЕДНОСТЬ УРОНА ---
+                # После разрушения боковой брони (left/right_side_armor) следующий
+                # под ударом — hull. Но пока живо орудие (weapon), оно принимает
+                # урон вместо hull: цепочка side_armor → weapon → hull.
+                target_key = key
+                if key == "hull":
+                    weapon = self.parts.get("weapon")
+                    if weapon is not None and weapon["alive"] and weapon["hp"] > 0:
+                        target_key = "weapon"
+                target = self.parts[target_key]
+                target["hp"] = max(0.0, target["hp"] - dmg)
                 hit_any = True
-                if part["hp"] <= 0:
-                    part["alive"] = False
+                if target["hp"] <= 0:
+                    target["alive"] = False
         if not any(p["alive"] for p in self.parts.values()):
             self.is_destroyed = True
         return hit_any
 
     def any_alive(self):
         return any(p["alive"] for p in self.parts.values())
+
+    def engine_ok(self):
+        """Двигатель на ходу: модуль жив и его прочность > 10.
+
+        Тестовая логика: при HP ≤ 10 двигатель не работает — скорость 0,
+        свечение (engine_glow) не рисуется."""
+        engine = self.parts.get("engine")
+        if engine is None:
+            return False
+        return engine["alive"] and engine["hp"] > 10.0
+
+    def weapon_ok(self):
+        """Орудие рабочее: модуль жив и прочность > 0.
+
+        При HP ≤ 0 модуль орудия уничтожен, и Эсминец прекращает стрельбу."""
+        weapon = self.parts.get("weapon")
+        if weapon is None:
+            return False
+        return weapon["alive"] and weapon["hp"] > 0
+
+    def _engine_emit_local_x(self):
+        """Локальная координата выброса шлейфа по -X (к корме), за краем свечения.
+
+        Исходим из центра двигателя (обычно -48 по X) + сдвиг свечения
+        GLOW_SHIFT_X (-14) + вынос TRAIL_FAR за край. Если двигатель уничтожен —
+        берём базовый GLOW_OFFSET."""
+        if self.parts.get("engine") and self.parts["engine"]["alive"] \
+                and self.parts["engine"]["local_rect"].width > 0:
+            base = self.parts["engine"]["local_rect"].centerx
+        else:
+            base = GLOW_OFFSET[0]
+        return base + GLOW_SHIFT_X - TRAIL_FAR + TRAIL_TO_CENTER
+
+    def _update_trail(self, engine_on):
+        """Обновляет шлейф двигателя (как у ракеты, но слабее).
+
+        Пока двигатель работает (engine_on) каждый кадр добавляется сегмент за
+        кормой — шлейф тянется постоянно. При выключенном двигателе сегменты
+        не добавляются, а старые постепенно затухают (метод вызывается всё
+        равно, чтобы шлейф таял, а не «застывал»).
+
+        Каждый сегмент хранит (x, y, угол_поворота, возраст): угол фиксируется
+        в момент добавления, чтобы при повороте корабля старые сегменты не
+        «перекручивались» новым курсом и шлейф шёл строго по траектории."""
+        if engine_on:
+            # Точка выброса — корма двигателя (край свечения), дальше от центра,
+            # чем было — чтобы шлейф был виден за краем корабля, а не под корпусом.
+            rad = math.radians(self.angle)
+            ex = self._engine_emit_local_x()          # локальный выброс по -X (корма)
+            bx = self.x + (ex) * math.cos(rad)
+            by = self.y + (ex) * math.sin(rad)
+            self.trail.append((bx, by, self.angle, 0))
+            if len(self.trail) > TRAIL_MAX_LEN:
+                self.trail.pop(0)
+        else:
+            # Двигатель выключен — шлейф тает: убираем по одному старейшему.
+            if self.trail:
+                self.trail.pop(0)
+        for i in range(len(self.trail)):
+            x, y, sa, age = self.trail[i]
+            nl = len(self.trail) - 1 - i
+            self.trail[i] = (x, y, sa, nl)
 
     def update(self, target=None):
         if self.is_destroyed:
@@ -361,8 +472,8 @@ class CompTestShip:
 
         # --- СТРЕЛЬБА по игроку ---
         # Если игрок ближе FIRE_RANGE и пушка нацелена на него — один выстрел
-        # каждые FIRE_INTERVAL мс.
-        if self.last_player_x is not None and self.last_player_y is not None:
+        # каждые FIRE_INTERVAL мс. Если орудие уничтожено — стрельба прекращается.
+        if self.weapon_ok() and self.last_player_x is not None and self.last_player_y is not None:
             pdx = self.last_player_x - self.x
             pdy = self.last_player_y - self.y
             pdist = math.hypot(pdx, pdy)
@@ -382,9 +493,11 @@ class CompTestShip:
 
         # --- ДВИЖЕНИЕ по сектору (патрулирование) ---
         # Рубка command_cabin — главная часть, задаёт позицию и курс корабля.
+        # Если двигатель не работает (HP ≤ 10) — корабль не поворачивается
+        # и не движется (скорость 0), только пушка и свечение отключаются.
 
         # 1. Поворачиваемся носом к цели (вся сборка поворачивается на self.angle)
-        if self.target_x is not None:
+        if self.target_x is not None and self.engine_ok():
             target_angle = math.degrees(math.atan2(self.target_y - self.y,
                                                    self.target_x - self.x))
             diff = target_angle - self.angle
@@ -403,7 +516,7 @@ class CompTestShip:
         self.angle %= 360.0
 
         # 2. Двигаемся вперёд (по направлению носа) к цели
-        if self.target_x is not None:
+        if self.target_x is not None and self.engine_ok():
             dx = self.target_x - self.x
             dy = self.target_y - self.y
             dist = math.hypot(dx, dy)
@@ -417,6 +530,8 @@ class CompTestShip:
 
         # 3. Обновляем позиции хитбоксов частей под новым центром
         self._refresh_part_rects()
+
+        # (Шлейф двигателя отключён.)
 
     def _turret_pivot_world(self):
         """Возвращает мировую позицию оси вращения пушки (центр корабля,
@@ -477,6 +592,28 @@ class CompTestShip:
             self.turret_angle -= step
         else:
             self.turret_angle = angle
+
+    def _turret_looking_at_player(self, player):
+        """True, если линия орудия фактически пересекает/наведена на игрока.
+
+        Считаем наведённой, когда угол между направлением орудия (turret_angle)
+        и направлением от оси пушки на игрока близок к 0 (в пределах точности
+        наведения AIM_TOLERANCE) и игрок в пределах дальности орудия."""
+        if player is None or getattr(player, 'is_destroyed', False):
+            return False
+        ox, oy = self._turret_pivot_world()
+        dx = player.x - ox
+        dy = player.y - oy
+        dist = math.hypot(dx, dy)
+        if dist > FIRE_RANGE:
+            return False
+        to_player = math.degrees(math.atan2(dy, dx))
+        diff = to_player - self.turret_angle
+        while diff > 180:
+            diff -= 360
+        while diff < -180:
+            diff += 360
+        return abs(diff) <= AIM_TOLERANCE
 
     def _fire_bullet(self, aim_angle):
         """Создаёт выстрел из орудия эсминца в направлении aim_angle."""
@@ -598,9 +735,11 @@ class CompTestShip:
         cx = int(self.x - camera.x)
         cy = int(self.y - camera.y)
 
+        # Шлейф двигателя отключён (не рисуется).
+
         # --- СВЕЧЕНИЕ ДВИГАТЕЛЯ (нижний слой — рисуется ПОД частями корабля) ---
         glow_frames = [f for f in self.glow_sprites if f is not None]
-        if glow_frames:
+        if glow_frames and self.engine_ok():
             glow = glow_frames[self.glow_index % len(glow_frames)]
             # Позиция свечения: берём центр двигателя из local_rect (если модуль
             # жив), иначе отступаем от центра корабля на GLOW_OFFSET к корме.
@@ -652,6 +791,28 @@ class CompTestShip:
                     rot = pygame.transform.rotate(sprite, -self.turret_angle)
                     rect = rot.get_rect(center=(int(sx), int(sy)))
                     surface.blit(rot, rect)
+
+                # --- ЛИНИЯ НАПРАВЛЕНИЯ ОРУДИЯ (1px, полупрозрачная) ---
+                # Рисуем на временном прозрачном surface, затем blit с set_alpha,
+                # чтобы линия была менее яркой (pygame.draw.line игнорирует alpha).
+                rad_t = math.radians(self.turret_angle)
+                start = (int(sx), int(sy))
+                lx2 = int(wpx + math.cos(rad_t) * TURRET_AIM_LINE_LEN - camera.x)
+                ly2 = int(wpy + math.sin(rad_t) * TURRET_AIM_LINE_LEN - camera.y)
+                end = (lx2, ly2)
+                minx = min(start[0], end[0]); maxx = max(start[0], end[0])
+                miny = min(start[1], end[1]); maxy = max(start[1], end[1])
+                bw = maxx - minx + 1
+                bh = maxy - miny + 1
+                if bw > 0 and bh > 0:
+                    itmp = pygame.Surface((bw, bh), pygame.SRCALPHA)
+                    hit = self._turret_looking_at_player(player)
+                    base_c = TURRET_AIM_LINE_COLOR_HIT if hit else TURRET_AIM_LINE_COLOR
+                    pygame.draw.line(itmp, base_c[:3],
+                                     (start[0] - minx, start[1] - miny),
+                                     (end[0] - minx, end[1] - miny), 1)
+                    itmp.set_alpha(base_c[3])
+                    surface.blit(itmp, (minx, miny))
 
         # Отладка: рисуем повёрнутые оболочки коллизий (для каждой живой части)
         if SHOW_TEST_SHIP_HITBOXES:
