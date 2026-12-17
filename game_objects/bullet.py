@@ -2,6 +2,11 @@
 import pygame
 import math
 
+# --- Шлейф пули (лёгкий, ~15px) ---
+BULLET_TRAIL_LEN = 15.0        # длина хвоста позади пули (px)
+BULLET_TRAIL_ALPHA = 60        # прозрачность хвоста (еле заметный)
+BULLET_TRAIL_COLOR = (200, 225, 255)  # светлый голубовато-белый
+
 class Bullet:
     def __init__(self, x, y, angle, speed=12, max_distance=300, base_velocity=None):
         """
@@ -69,10 +74,32 @@ class Bullet:
         return self.distance_traveled < self.max_distance
 
     def draw(self, surface, camera):
-        """Рисует пулю с поворотом на её угол"""
+        """Рисует пулю с поворотом на её угол + лёгкий шлейф позади (~15px)."""
         cam_x, cam_y = camera.x, camera.y
         draw_x = self.x - cam_x
         draw_y = self.y - cam_y
+
+        # --- Шлейф пули (еле заметный, тянется назад против направления) ---
+        vl = self.velocity.length()
+        if vl > 1e-6:
+            # Точка хвоста: за пулей на BULLET_TRAIL_LEN против вектора скорости.
+            tx = draw_x - (self.velocity.x / vl) * BULLET_TRAIL_LEN
+            ty = draw_y - (self.velocity.y / vl) * BULLET_TRAIL_LEN
+            minx = int(min(draw_x, tx))
+            maxx = int(max(draw_x, tx))
+            miny = int(min(draw_y, ty))
+            maxy = int(max(draw_y, ty))
+            w = max(1, maxx - minx + 1)
+            h = max(1, maxy - miny + 1)
+            trail_surf = pygame.Surface((w, h), pygame.SRCALPHA)
+            pygame.draw.line(
+                trail_surf, BULLET_TRAIL_COLOR,
+                (int(draw_x - minx), int(draw_y - miny)),
+                (int(tx - minx), int(ty - miny)),
+                1,
+            )
+            trail_surf.set_alpha(BULLET_TRAIL_ALPHA)
+            surface.blit(trail_surf, (minx, miny))
 
         if not self.sprite:
             # Если спрайта нет — рисуем красный квадрат (для отладки)
