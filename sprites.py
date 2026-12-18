@@ -123,6 +123,22 @@ def get_explosion_sprites():
     return sprites
 
 
+def _dim_sprite(surf, factor):
+    """Возвращает копию спрайта с затемнёнными пикселями (RGB*factor, factor<=1).
+
+    Сохраняет альфа-канал нетронутым. factor=0.67 затемняет в ~1.5 раза."""
+    if surf is None:
+        return surf
+    out = surf.copy()
+    w, h = out.get_size()
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = out.get_at((x, y))
+            if a:
+                out.set_at((x, y), (int(r * factor), int(g * factor), int(b * factor), a))
+    return out
+
+
 def get_anim_explosion_sprites():
     """Загружает серию кадров взрыва expl_01_anim00..09 (большой взрыв).
 
@@ -132,7 +148,7 @@ def get_anim_explosion_sprites():
     for i in range(10):
         full = os.path.join(ASSETS_DIR, f"explosions/expl_01_anim{i:02d}.png")
         if os.path.exists(full):
-            sprites.append(load_image(f"explosions/expl_01_anim{i:02d}.png"))
+            sprites.append(_dim_sprite(load_image(f"explosions/expl_01_anim{i:02d}.png"), 0.67))
     return sprites
 
 

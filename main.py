@@ -2075,6 +2075,10 @@ def main():
                                 for debris_sprite in debris_sprites:
                                     debris = ShipDebris(obj.x, obj.y, debris_sprite)
                                     debris_list.append(debris)
+                            # Анимированный взрыв expl_01_anim при разрушении (HP <= 0)
+                            if obj.just_destroyed and anim_explosion_sprites:
+                                explosions.append(Explosion(obj.x, obj.y,
+                                                            anim_explosion_sprites, frame_delay=4))
                         break
 
         # --- ОБНОВЛЕНИЕ РАКЕТ ---
@@ -2111,6 +2115,12 @@ def main():
                             debris_list.append(debris)
                         if current_sector and target in current_sector.objects:
                             current_sector.objects.remove(target)
+
+                    # Анимированный взрыв expl_01_anim при разрушении разведчика/истребителя
+                    if isinstance(target, (ScoutShip, DestroyerShip)) \
+                            and target.just_destroyed and anim_explosion_sprites:
+                        explosions.append(Explosion(target.x, target.y,
+                                                    anim_explosion_sprites, frame_delay=4))
 
                 rockets.remove(rocket)
             elif not rocket.is_active():

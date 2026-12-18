@@ -42,6 +42,7 @@ class ScoutShip:
         # Здоровье и уничтожение
         self.hp = 50
         self.is_destroyed = False
+        self.just_destroyed = False
         self.physics_active = True
         self.destroyed_sprite = None
         self.combat_target = None
@@ -627,6 +628,7 @@ class ScoutShip:
                 self.emit_anti_amoeba_field()
         if self.hp <= 0:
             self.is_destroyed = True
+            self.just_destroyed = True
             self.state = 'DESTROYED'
             self.is_thrusting = False
             self.combat_target = None
