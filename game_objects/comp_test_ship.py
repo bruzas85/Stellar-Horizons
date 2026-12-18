@@ -92,6 +92,15 @@ PART_HITBOX_COLORS = {
     "weapon": (255, 60, 60),
 }
 
+# --- СЖАТИЕ БОКСОВ КОЛЛИЗИИ (в пикселях, сколько убавить с каждой стороны) ---
+# key: (left, top, right, bottom). Не указанный модуль — бокс без сжатия.
+PART_HITBOX_SHRINK = {
+    # Рубка: убавить 5 сверху, 5 снизу, 20 слева (справа не трогаем).
+    "command_cabin": (20, 5, 0, 5),
+    # Броня бока низ: убавить 20 сверху и 20 снизу.
+    "right_side_armor": (0, 20, 0, 20),
+}
+
 # --- ПРОЧНОСТЬ МОДУЛЕЙ (тестовая логика эсминца) ---
 # Броня (engine_armor, front_*/side_armor) — 100 HP.
 # Корпус/двигатель/рубка (hull, engine, command_cabin) — 50 HP.
@@ -262,6 +271,16 @@ class CompTestShip:
             local_rect = pygame.Rect(world_rect)
             local_rect.center = (world_rect.centerx - self.x,
                                  world_rect.centery - self.y)
+            # Сжатие бокса коллизии (слева/сверху/справа/снизу) для выбранных модулей.
+            shrink = PART_HITBOX_SHRINK.get(key)
+            if shrink:
+                shrink_l, shrink_t, shrink_r, shrink_b = shrink
+                local_rect = pygame.Rect(
+                    local_rect.left + shrink_l,
+                    local_rect.top + shrink_t,
+                    max(1, local_rect.width - shrink_l - shrink_r),
+                    max(1, local_rect.height - shrink_t - shrink_b),
+                )
             self.parts[key] = {"alive": True, "rect": world_rect,
                                "local_rect": local_rect,
                                "hp": MODULE_HP.get(key, 100.0),
