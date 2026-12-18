@@ -123,6 +123,19 @@ def get_explosion_sprites():
     return sprites
 
 
+def get_anim_explosion_sprites():
+    """Загружает серию кадров взрыва expl_01_anim00..09 (большой взрыв).
+
+    Кадры перечислены по возрастанию индекса; отсутствующие (например 07)
+    пропускаются. Дубль "expl_01_anim06 (1).png" игнорируется."""
+    sprites = []
+    for i in range(10):
+        full = os.path.join(ASSETS_DIR, f"explosions/expl_01_anim{i:02d}.png")
+        if os.path.exists(full):
+            sprites.append(load_image(f"explosions/expl_01_anim{i:02d}.png"))
+    return sprites
+
+
 
 def get_destroyer_destroyed_sprite():
     """Загружает спрайт уничтоженного истребителя."""

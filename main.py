@@ -10,6 +10,7 @@ from config import WORLD_WIDTH, WORLD_HEIGHT, COSMIC_ZOOM
 from config import PLANET_ROOM_WIDTH, PLANET_ROOM_HEIGHT
 from game_objects.static_ship import StaticShip
 from sprites import get_backgrounds, get_ship_sprites, get_asteroid_sprites, get_warden_sprites, get_explosion_sprites, get_player_destroyed_sprite, get_drone_sprite, get_scan_sprites
+from sprites import get_anim_explosion_sprites
 from sprites import get_crystal_sprite
 from game_objects.crystal import Crystal
 from game_objects.player import PlayerShip
@@ -167,6 +168,7 @@ def main():
         DestroyerShip.set_bullet_sprite(bullet_sprite)
         rocket_sprites = get_rocket_sprites()
         explosion_sprites = get_explosion_sprites()
+        anim_explosion_sprites = get_anim_explosion_sprites()
         sparks_sprites = get_sparks_sprites()
 
         explosions = []
@@ -2005,6 +2007,16 @@ def main():
                         if bullet in player.bullets:
                             player.bullets.remove(bullet)
                             explosions.append(Explosion(bullet.x, bullet.y, sparks_sprites))
+                            # Анимированный взрыв спрайтов expl_01_anim при попадании.
+                            if anim_explosion_sprites:
+                                explosions.append(Explosion(bullet.x, bullet.y,
+                                                            anim_explosion_sprites, frame_delay=4))
+                        # При разрушении модуля — большой взрыв в его позиции.
+                        if obj.destroyed_this_hit and anim_explosion_sprites \
+                                and obj.destroyed_this_pos:
+                            ex_x, ex_y = obj.destroyed_this_pos
+                            explosions.append(Explosion(ex_x, ex_y,
+                                                        anim_explosion_sprites, frame_delay=4))
                         break
 
         # --- ПОПАДАНИЕ ПУЛЬ ПО АМЁБЕ ---

@@ -269,6 +269,12 @@ class CompTestShip:
 
         self.is_destroyed = False
 
+        # Информация о разрушенном за последнее попадание модуле (для взрыва):
+        # destroyed_this_hit — имя модуля (str) или None; destroyed_this_pos —
+        # мировая позиция центра модуля в момент разрушения (или None).
+        self.destroyed_this_hit = None
+        self.destroyed_this_pos = None
+
         # --- Орудие ---
         # Угол поворота пушки (ммр, совпадает с курсом корабля). Пушка смещена
         # на 14px «назад» от центра и следит за игроком при его приближении.
@@ -350,6 +356,8 @@ class CompTestShip:
         (неповоротённому) локальному прямоугольнику модуля."""
         dmg = HIT_DAMAGE if damage is None else damage
         hit_any = False
+        self.destroyed_this_hit = None
+        self.destroyed_this_pos = None
         if bullet_rect is None:
             return False
         # Центр пули в мировых координатах
@@ -381,6 +389,14 @@ class CompTestShip:
                 hit_any = True
                 if target["hp"] <= 0:
                     target["alive"] = False
+                    # Запоминаем уничтоженный модуль и его мировую позицию.
+                    self.destroyed_this_hit = target_key
+                    local_cx, local_cy = target["local_rect"].center
+                    rad = math.radians(self.angle)
+                    self.destroyed_this_pos = (
+                        self.x + local_cx * math.cos(rad) - local_cy * math.sin(rad),
+                        self.y + local_cx * math.sin(rad) + local_cy * math.cos(rad),
+                    )
         if not any(p["alive"] for p in self.parts.values()):
             self.is_destroyed = True
         return hit_any
