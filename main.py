@@ -2007,11 +2007,8 @@ def main():
                         if bullet in player.bullets:
                             player.bullets.remove(bullet)
                             explosions.append(Explosion(bullet.x, bullet.y, sparks_sprites))
-                            # Анимированный взрыв спрайтов expl_01_anim при попадании.
-                            if anim_explosion_sprites:
-                                explosions.append(Explosion(bullet.x, bullet.y,
-                                                            anim_explosion_sprites, frame_delay=4))
-                        # При разрушении модуля — большой взрыв в его позиции.
+                        # Анимированный взрыв спрайтов expl_01_anim ТОЛЬКО при
+                        # разрушении модуля (HP <= 0), в позиции модуля.
                         if obj.destroyed_this_hit and anim_explosion_sprites \
                                 and obj.destroyed_this_pos:
                             ex_x, ex_y = obj.destroyed_this_pos
