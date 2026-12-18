@@ -435,6 +435,20 @@ class CompTestShip:
             return False
         return engine["alive"] and engine["hp"] > 10.0
 
+    def movement_ok(self):
+        """Движение разрешено: работает двигатель И живы рубка (command_cabin)
+        и корпус (hull).
+
+        Если рубка или корпус уничтожены (HP ≤ 0) — двигатель «перестаёт
+        работать» и корабль останавливается (не поворачивается и не движется)."""
+        if not self.engine_ok():
+            return False
+        cabin = self.parts.get("command_cabin")
+        hull = self.parts.get("hull")
+        if cabin is None or hull is None:
+            return False
+        return cabin["alive"] and cabin["hp"] > 0 and hull["alive"] and hull["hp"] > 0
+
     def weapon_ok(self):
         """Орудие рабочее: модуль жив и прочность > 0.
 
@@ -534,7 +548,7 @@ class CompTestShip:
         # и не движется (скорость 0), только пушка и свечение отключаются.
 
         # 1. Поворачиваемся носом к цели (вся сборка поворачивается на self.angle)
-        if self.target_x is not None and self.engine_ok():
+        if self.target_x is not None and self.movement_ok():
             target_angle = math.degrees(math.atan2(self.target_y - self.y,
                                                    self.target_x - self.x))
             diff = target_angle - self.angle
@@ -553,7 +567,7 @@ class CompTestShip:
         self.angle %= 360.0
 
         # 2. Двигаемся вперёд (по направлению носа) к цели
-        if self.target_x is not None and self.engine_ok():
+        if self.target_x is not None and self.movement_ok():
             dx = self.target_x - self.x
             dy = self.target_y - self.y
             dist = math.hypot(dx, dy)
