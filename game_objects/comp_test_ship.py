@@ -790,7 +790,10 @@ class CompTestShip:
 
         # --- СВЕЧЕНИЕ ДВИГАТЕЛЯ (нижний слой — рисуется ПОД частями корабля) ---
         glow_frames = [f for f in self.glow_sprites if f is not None]
-        if glow_frames and self.engine_ok():
+        # Свечение riсуется, только пока корабль может двигаться (двигатель жив,
+        # рубка и корпус целы). После удара по двигателю, рубке или корпусу
+        # свечение гаснет, как движение.
+        if glow_frames and self.movement_ok():
             glow = glow_frames[self.glow_index % len(glow_frames)]
             # Позиция свечения: берём центр двигателя из local_rect (если модуль
             # жив), иначе отступаем от центра корабля на GLOW_OFFSET к корме.
