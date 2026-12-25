@@ -40,6 +40,14 @@ COLLISION_FORCE = 8.0          # сила толчка астероида при
 OBSTACLE_SCAN_RANGE = 450      # на какой дистанции «видит» астероиды
 AVOIDANCE_DECAY = 0.90         # скорость возврата к курсу после обхода
 
+# --- Крупные астероиды (> 32px) ближе 200px: замедление и поиск обхода ---
+LARGE_ASTEROID_SIZE = 32                # «крупный» — астероид size_px > 32
+LARGE_ASTEROID_DANGER_DIST = 200.0      # дистанция сближения (px)
+LARGE_ASTEROID_SLOW_FACTOR = 0.45       # минимальный множитель скорости вплотную
+AVOID_CLEARANCE_TURN = 60.0             # угол-кандидат поворота для обхода (град)
+AVOID_CLEARANCE_LOOKAHEAD = 240.0       # на сколько вперёд проверяем свободу пути
+AVOID_CLEARANCE_STEPS = 8               # число точек проверки траектории
+
 # --- Крен (bank) при уклонении ---
 ROLL_MAX_DEG = 14.0            # максимальный угол крена (градусы, «небольшой»)
 ROLL_RESPONSE = 0.18           # плавность изменения крена за кадр
@@ -92,6 +100,10 @@ class ShadowBlade:
 
         # Крен (визуальный, градусы; + — вправо, − — влево)
         self.roll = 0.0
+
+        # Множитель скорости рядом с крупными астероидами (>32px, ближе 200px):
+        # 1.0 — опасности рядом нет, ниже — замедление.
+        self.speed_factor = 1.0
 
         self.is_thrusting = False
         self.sector = None       # ссылка на сектор (для проверки астероидов)
@@ -150,10 +162,96 @@ class ShadowBlade:
                 self.angular_velocity -= self.turn_acceleration
 
     # ------------------------------------------------------------------
+    # Крупные астероиды (> 32px): замедление и поиск пути обхода
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _ast_radius(ast):
+        """Радиус астероида (половина его габарита)."""
+        try:
+            return max(ast.rect.width, ast.rect.height) / 2.0
+        except Exception:
+            return getattr(ast, 'size_px', 32) / 2.0
+
+    def _large_asteroids(self):
+        """Крупные астероиды (size_px > 32) в текущем секторе."""
+        if self.sector is None or not getattr(self.sector, 'asteroids', None):
+            return
+        for ast in self.sector.asteroids:
+            if getattr(ast, 'marked_for_removal', False):
+                continue
+            if getattr(ast, 'size_px', 0) <= LARGE_ASTEROID_SIZE:
+                continue
+            yield ast
+
+    def _nearest_large_asteroid(self):
+        """Ближайший крупный астероид (distance от центра) или (None, None)."""
+        best_ast = None
+        best_dist = None
+        for ast in self._large_asteroids():
+            d = math.hypot(ast.x - self.x, ast.y - self.y)
+            if best_dist is None or d < best_dist:
+                best_ast, best_dist = ast, d
+        return best_ast, best_dist
+
+    def _speed_factor(self):
+        """Множитель скорости: снижается при сближении с крупным астероидом
+        (>32px) ближе 200px; плавно от 1.0 на границе до ~0.45 вплотную."""
+        ast, dist = self._nearest_large_asteroid()
+        if ast is None or dist is None or dist >= LARGE_ASTEROID_DANGER_DIST:
+            return 1.0
+        t = max(0.0, dist) / LARGE_ASTEROID_DANGER_DIST
+        return LARGE_ASTEROID_SLOW_FACTOR + \
+            (1.0 - LARGE_ASTEROID_SLOW_FACTOR) * t
+
+    def _path_clearance(self, angle_deg):
+        """Свобода пути по направлению angle_deg.
+
+        Сэмплирует точки вперёд по лучу и считает минимальный зазор от точки до
+        края астероида (расстояние до центра минус радиус). Чем больше — тем
+        свободнее путь."""
+        rad = math.radians(angle_deg)
+        dx = math.cos(rad)
+        dy = math.sin(rad)
+        min_clear = AVOID_CLEARANCE_LOOKAHEAD
+        asteroids = []
+        if self.sector is not None and getattr(self.sector, 'asteroids', None):
+            asteroids = [a for a in self.sector.asteroids
+                         if not getattr(a, 'marked_for_removal', False)]
+        for i in range(1, AVOID_CLEARANCE_STEPS + 1):
+            t = AVOID_CLEARANCE_LOOKAHEAD * i / AVOID_CLEARANCE_STEPS
+            px = self.x + dx * t
+            py = self.y + dy * t
+            for ast in asteroids:
+                d = math.hypot(ast.x - px, ast.y - py) - self._ast_radius(ast)
+                if d < min_clear:
+                    min_clear = d
+        return min_clear
+
+    def _choose_avoid_side(self, ast):
+        """Выбирает сторону обхода крупного астероида: +1 вправо, -1 влево.
+
+        Оценивает зазор по кандидатным направлениям (поворот на ±60° от
+        текущего курса) и выбирает ту сторону, где путь свободнее (меньше
+        вероятности столкнуться с этим и другими астероидами)."""
+        right_clear = self._path_clearance(self.angle + AVOID_CLEARANCE_TURN)
+        left_clear = self._path_clearance(self.angle - AVOID_CLEARANCE_TURN)
+        if abs(right_clear - left_clear) < 1e-6:
+            # равнозначно — уходим в сторону от астероида
+            rad = math.radians(self.angle)
+            side_offset = (ast.x - self.x) * (-math.sin(rad)) + \
+                (ast.y - self.y) * math.cos(rad)
+            return -1 if side_offset > 0 else 1
+        return 1 if right_clear > left_clear else -1
+
+    # ------------------------------------------------------------------
     # Облёт астероидов
     # ------------------------------------------------------------------
     def _check_obstacles_ahead(self):
-        """Проверяет астероиды на пути и задаёт угол уклонения."""
+        """Проверяет астероиды на пути и задаёт угол уклонения.
+
+        Крупные астероиды (>32px) в пределах 200px требуют обхода: сторона
+        обхода выбирается по свободе пути (`_choose_avoid_side`). Остальные
+        астероиды — по «коридору» впереди, как раньше."""
         if self.sector is None or not hasattr(self.sector, 'asteroids'):
             return
         if not self.sector.asteroids:
@@ -166,6 +264,7 @@ class ShadowBlade:
         closest_dist = self.obstacle_scan_range
         closest_obstacle = None
         closest_side = 1  # по умолчанию уклоняемся вправо
+        closest_is_large_near = False
 
         for ast in self.sector.asteroids:
             if getattr(ast, 'marked_for_removal', False):
@@ -178,28 +277,38 @@ class ShadowBlade:
             if dist > self.obstacle_scan_range or dist < 1:
                 continue
 
-            # Проекция вектора «к астероиду» на вектор направления корабля
             forward_proj = dx * dir_x + dy * dir_y
             if forward_proj < 0:
                 continue  # астероид позади — пропускаем
 
-            # Боковое отклонение (перпендикуляр к курсу)
             perp_x = -dir_y
             perp_y = dir_x
             side_offset = dx * perp_x + dy * perp_y
 
-            ast_radius = max(ast.rect.width, ast.rect.height) / 2 \
-                if hasattr(ast, 'rect') else 20
+            ast_radius = self._ast_radius(ast)
+            is_large_near = (getattr(ast, 'size_px', 0) > LARGE_ASTEROID_SIZE
+                             and dist <= LARGE_ASTEROID_DANGER_DIST)
 
-            if abs(side_offset) < ast_radius + 50:
-                if forward_proj < closest_dist:
-                    closest_dist = forward_proj
+            if is_large_near or abs(side_offset) < ast_radius + 50:
+                eff_dist = dist if is_large_near else forward_proj
+                if eff_dist < closest_dist:
+                    closest_dist = eff_dist
                     closest_obstacle = ast
-                    closest_side = -1 if side_offset > 0 else 1
+                    closest_is_large_near = is_large_near
+                    if is_large_near:
+                        closest_side = self._choose_avoid_side(ast)
+                    else:
+                        closest_side = -1 if side_offset > 0 else 1
 
         if closest_obstacle is not None:
-            urgency = 1.0 - (closest_dist / self.obstacle_scan_range)
-            self.avoidance_angle = closest_side * urgency * 90
+            if closest_is_large_near:
+                # Крупный астероид ближе 200px — начинаем обходить заранее.
+                urgency = 1.0 - (closest_dist / LARGE_ASTEROID_DANGER_DIST)
+                strength = 0.25 + 0.75 * max(0.0, min(1.0, urgency))
+                self.avoidance_angle = closest_side * strength * 90.0
+            else:
+                urgency = 1.0 - (closest_dist / self.obstacle_scan_range)
+                self.avoidance_angle = closest_side * urgency * 90
             self.avoidance_direction = closest_side
         else:
             self.avoidance_angle *= self.avoidance_decay
@@ -251,6 +360,11 @@ class ShadowBlade:
             self.pick_new_target()
             return
 
+        # Множитель скорости: рядом с крупным астероидом (>32px, ближе 200px)
+        # корабль сбрасывает скорость (плавно, пропорционально сближению).
+        self.speed_factor = self._speed_factor()
+        speed_cap = self.max_speed * self.patrol_speed_mult * self.speed_factor
+
         target_angle = 0.0
         dist_to_target = 99999.0
         if self.target_pos is not None:
@@ -266,9 +380,8 @@ class ShadowBlade:
             rad = math.radians(self.angle)
             direction = pygame.math.Vector2(math.cos(rad), math.sin(rad))
             self.velocity += direction * SHIP_ACCELERATION
-            max_patrol_speed = self.max_speed * self.patrol_speed_mult
-            if self.velocity.length() > max_patrol_speed:
-                self.velocity.scale_to_length(max_patrol_speed)
+            if self.velocity.length() > speed_cap:
+                self.velocity.scale_to_length(speed_cap)
             self.is_thrusting = True
 
             if dist_to_target < 120:
@@ -292,6 +405,10 @@ class ShadowBlade:
             now = pygame.time.get_ticks()
             if now - self.loiter_timer >= self.loiter_duration:
                 self.state = 'PICK_NEW'
+
+        # Ограничение скорости с учётом крупных астероидов рядом (любое состояние)
+        if self.velocity.length() > speed_cap:
+            self.velocity.scale_to_length(speed_cap)
 
         # Трение
         self.velocity *= SHIP_FRICTION
