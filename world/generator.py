@@ -49,6 +49,17 @@ class WorldGenerator:
                         print("[WARNING] Эсминец не создан — спрайты не загрузились")
                 except Exception as e:
                     print(f"[WARNING] Не удалось создать эсминец: {e}")
+                # --- КОРАБЛЬ SHADOWBLADE в комнате (0,0) ---
+                # Пока без движения, с анимацией включённых двигателей.
+                try:
+                    from game_objects.shadowblade import ShadowBlade
+                    sb_x = x * ROOM_WIDTH + ROOM_WIDTH // 2
+                    sb_y = y * ROOM_HEIGHT + ROOM_HEIGHT // 2 - 350
+                    shadowblade = ShadowBlade(sb_x, sb_y)
+                    sector.objects.append(shadowblade)
+                    print(f"[SHADOWBLADE] Корабль размещён в ({int(sb_x)}, {int(sb_y)})")
+                except Exception as e:
+                    print(f"[WARNING] Не удалось создать ShadowBlade: {e}")
             else:
                 sector.generate_clustered_field(
                     asteroid_sprites=asteroid_sprites,
