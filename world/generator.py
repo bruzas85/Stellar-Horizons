@@ -50,12 +50,20 @@ class WorldGenerator:
                 except Exception as e:
                     print(f"[WARNING] Не удалось создать эсминец: {e}")
                 # --- КОРАБЛЬ SHADOWBLADE в комнате (0,0) ---
-                # Пока без движения, с анимацией включённых двигателей.
+                # Движется как разведчик (патруль по комнате) с анимацией
+                # двигателей и небольшим креном при уклонении от астероидов.
                 try:
                     from game_objects.shadowblade import ShadowBlade
                     sb_x = x * ROOM_WIDTH + ROOM_WIDTH // 2
                     sb_y = y * ROOM_HEIGHT + ROOM_HEIGHT // 2 - 350
-                    shadowblade = ShadowBlade(sb_x, sb_y)
+                    shadowblade = ShadowBlade(
+                        sb_x, sb_y,
+                        room_left=x * ROOM_WIDTH,
+                        room_top=y * ROOM_HEIGHT,
+                        room_right=(x + 1) * ROOM_WIDTH,
+                        room_bottom=(y + 1) * ROOM_HEIGHT,
+                    )
+                    shadowblade.set_sector(sector)
                     sector.objects.append(shadowblade)
                     print(f"[SHADOWBLADE] Корабль размещён в ({int(sb_x)}, {int(sb_y)})")
                 except Exception as e:
