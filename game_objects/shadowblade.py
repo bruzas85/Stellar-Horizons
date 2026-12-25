@@ -48,6 +48,13 @@ AVOID_CLEARANCE_TURN = 60.0             # угол-кандидат поворо
 AVOID_CLEARANCE_LOOKAHEAD = 240.0       # на сколько вперёд проверяем свободу пути
 AVOID_CLEARANCE_STEPS = 8               # число точек проверки траектории
 
+# --- Радиусы безопасности астероидов и скопления ---
+# 32px -> 64px, 64px -> 128px (удвоенный размер). Если радиусы безопасности
+# пересекаются, астероиды считаются одним объектом-скоплением, которое
+# корабль облетает целиком (слева или справа), не влетая внутрь.
+SAFETY_RADIUS_FACTOR = 2.0
+CLUSTER_CORRIDOR_MARGIN = 16.0  # запас к радиусу при проверке «на курсе»
+
 # --- Крен (bank) при уклонении ---
 ROLL_MAX_DEG = 14.0            # максимальный угол крена (градусы, «небольшой»)
 ROLL_RESPONSE = 0.18           # плавность изменения крена за кадр
@@ -165,12 +172,59 @@ class ShadowBlade:
     # Крупные астероиды (> 32px): замедление и поиск пути обхода
     # ------------------------------------------------------------------
     @staticmethod
-    def _ast_radius(ast):
-        """Радиус астероида (половина его габарита)."""
-        try:
-            return max(ast.rect.width, ast.rect.height) / 2.0
-        except Exception:
-            return getattr(ast, 'size_px', 32) / 2.0
+    def _safety_radius(ast):
+        """Радиус безопасности астероида: 32px -> 64px, 64px -> 128px
+        (удвоенный размер; для 16px — 32px)."""
+        return float(getattr(ast, 'size_px', 32)) * SAFETY_RADIUS_FACTOR
+
+    def _asteroid_clusters(self):
+        """Скопления астероидов по пересечению радиусов безопасности.
+
+        Если радиусы безопасности двух астероидов пересекаются (расстояние
+        между центрами <= r1 + r2), они считаются одним объектом-скоплением.
+        Возвращает список словарей:
+            {"asteroids": [...], "center": (cx, cy), "radius": R}
+        где (cx, cy, R) — охватывающая окружность всего скопления."""
+        if self.sector is None or not getattr(self.sector, 'asteroids', None):
+            return []
+        asts = [a for a in self.sector.asteroids
+                if not getattr(a, 'marked_for_removal', False)]
+        n = len(asts)
+        if n == 0:
+            return []
+        radii = [self._safety_radius(a) for a in asts]
+        parent = list(range(n))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(n):
+            for j in range(i + 1, n):
+                d = math.hypot(asts[i].x - asts[j].x, asts[i].y - asts[j].y)
+                if d <= radii[i] + radii[j]:
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[rj] = ri
+
+        groups = {}
+        for i in range(n):
+            groups.setdefault(find(i), []).append(i)
+
+        clusters = []
+        for idxs in groups.values():
+            members = [asts[i] for i in idxs]
+            cx = sum(a.x for a in members) / len(members)
+            cy = sum(a.y for a in members) / len(members)
+            # Радиус охватывающей окружности: до самой дальней границы
+            # радиуса безопасности среди участников скопления.
+            R = max(math.hypot(a.x - cx, a.y - cy) + self._safety_radius(a)
+                    for a in members)
+            clusters.append({"asteroids": members,
+                             "center": (cx, cy), "radius": R})
+        return clusters
 
     def _large_asteroids(self):
         """Крупные астероиды (size_px > 32) в текущем секторе."""
@@ -204,11 +258,11 @@ class ShadowBlade:
             (1.0 - LARGE_ASTEROID_SLOW_FACTOR) * t
 
     def _path_clearance(self, angle_deg):
-        """Свобода пути по направлению angle_deg.
+        """Свобода пути по направлению angle_deg (по радиусам безопасности).
 
-        Сэмплирует точки вперёд по лучу и считает минимальный зазор от точки до
-        края астероида (расстояние до центра минус радиус). Чем больше — тем
-        свободнее путь."""
+        Сэмплирует точки вперёд по лучу и считает минимальный зазор от точки
+        до границы радиуса безопасности астероида (расстояние до центра минус
+        радиус безопасности). Чем больше — тем свободнее путь."""
         rad = math.radians(angle_deg)
         dx = math.cos(rad)
         dy = math.sin(rad)
@@ -222,94 +276,102 @@ class ShadowBlade:
             px = self.x + dx * t
             py = self.y + dy * t
             for ast in asteroids:
-                d = math.hypot(ast.x - px, ast.y - py) - self._ast_radius(ast)
+                d = math.hypot(ast.x - px, ast.y - py) - self._safety_radius(ast)
                 if d < min_clear:
                     min_clear = d
         return min_clear
 
-    def _choose_avoid_side(self, ast):
-        """Выбирает сторону обхода крупного астероида: +1 вправо, -1 влево.
+    def _choose_avoid_side(self, target):
+        """Выбирает сторону обхода объекта/скопления: +1 вправо, -1 влево.
 
-        Оценивает зазор по кандидатным направлениям (поворот на ±60° от
-        текущего курса) и выбирает ту сторону, где путь свободнее (меньше
-        вероятности столкнуться с этим и другими астероидами)."""
+        `target` — астероид/объект с .x/.y или кортеж (cx, cy) центра
+        скопления. Оценивает зазор по кандидатным направлениям (поворот на
+        ±60° от текущего курса) и выбирает сторону, где путь свободнее
+        (учитывая радиусы безопасности всех астероидов)."""
+        if isinstance(target, (tuple, list)):
+            cx, cy = target[0], target[1]
+        else:
+            cx, cy = target.x, target.y
         right_clear = self._path_clearance(self.angle + AVOID_CLEARANCE_TURN)
         left_clear = self._path_clearance(self.angle - AVOID_CLEARANCE_TURN)
         if abs(right_clear - left_clear) < 1e-6:
-            # равнозначно — уходим в сторону от астероида
+            # равнозначно — уходим в сторону от центра скопления
             rad = math.radians(self.angle)
-            side_offset = (ast.x - self.x) * (-math.sin(rad)) + \
-                (ast.y - self.y) * math.cos(rad)
-            return -1 if side_offset > 0 else 1
+            side_offset = (cx - self.x) * (-math.sin(rad)) + \
+                (cy - self.y) * math.cos(rad)
+            if side_offset > 0:
+                return -1
+            if side_offset < 0:
+                return 1
+            return 1
         return 1 if right_clear > left_clear else -1
 
     # ------------------------------------------------------------------
-    # Облёт астероидов
+    # Облёт скоплений астероидов
     # ------------------------------------------------------------------
     def _check_obstacles_ahead(self):
-        """Проверяет астероиды на пути и задаёт угол уклонения.
+        """Проверяет скопления астероидов на пути и задаёт угол уклонения.
 
-        Крупные астероиды (>32px) в пределах 200px требуют обхода: сторона
-        обхода выбирается по свободе пути (`_choose_avoid_side`). Остальные
-        астероиды — по «коридору» впереди, как раньше."""
+        Астероиды с пересекающимися радиусами безопасности (32px -> 64px,
+        64px -> 128px) воспринимаются как один объект-скопление. Корабль
+        облетает его с правой или левой стороны (по свободе пути), не
+        влетая внутрь радиуса безопасности."""
         if self.sector is None or not hasattr(self.sector, 'asteroids'):
             return
         if not self.sector.asteroids:
             return
 
+        clusters = self._asteroid_clusters()
         rad = math.radians(self.angle)
         dir_x = math.cos(rad)
         dir_y = math.sin(rad)
 
         closest_dist = self.obstacle_scan_range
-        closest_obstacle = None
-        closest_side = 1  # по умолчанию уклоняемся вправо
-        closest_is_large_near = False
+        chosen_side = None
 
-        for ast in self.sector.asteroids:
-            if getattr(ast, 'marked_for_removal', False):
-                continue
-
-            dx = ast.x - self.x
-            dy = ast.y - self.y
+        for cl in clusters:
+            cx, cy = cl["center"]
+            R = cl["radius"]
+            dx = cx - self.x
+            dy = cy - self.y
             dist = math.hypot(dx, dy)
 
-            if dist > self.obstacle_scan_range or dist < 1:
-                continue
-
             forward_proj = dx * dir_x + dy * dir_y
-            if forward_proj < 0:
-                continue  # астероид позади — пропускаем
-
             perp_x = -dir_y
             perp_y = dir_x
             side_offset = dx * perp_x + dy * perp_y
 
-            ast_radius = self._ast_radius(ast)
-            is_large_near = (getattr(ast, 'size_px', 0) > LARGE_ASTEROID_SIZE
-                             and dist <= LARGE_ASTEROID_DANGER_DIST)
+            inside = dist <= R
+            if forward_proj < 0 and not inside:
+                continue  # скопление позади
 
-            if is_large_near or abs(side_offset) < ast_radius + 50:
-                eff_dist = dist if is_large_near else forward_proj
-                if eff_dist < closest_dist:
-                    closest_dist = eff_dist
-                    closest_obstacle = ast
-                    closest_is_large_near = is_large_near
-                    if is_large_near:
-                        closest_side = self._choose_avoid_side(ast)
+            if dist > self.obstacle_scan_range + R and not inside:
+                continue
+
+            edge_dist = max(0.0, dist - R)
+            if edge_dist >= closest_dist:
+                continue
+
+            # Угроза: курс пересекает радиус безопасности скопления
+            # (или корабль уже внутри него).
+            if inside or abs(side_offset) <= R + CLUSTER_CORRIDOR_MARGIN:
+                closest_dist = edge_dist
+                if inside:
+                    # Срочно выходим из радиуса: в сторону от центра.
+                    if side_offset > 0:
+                        chosen_side = -1
+                    elif side_offset < 0:
+                        chosen_side = 1
                     else:
-                        closest_side = -1 if side_offset > 0 else 1
+                        chosen_side = 1
+                else:
+                    chosen_side = self._choose_avoid_side((cx, cy))
 
-        if closest_obstacle is not None:
-            if closest_is_large_near:
-                # Крупный астероид ближе 200px — начинаем обходить заранее.
-                urgency = 1.0 - (closest_dist / LARGE_ASTEROID_DANGER_DIST)
-                strength = 0.25 + 0.75 * max(0.0, min(1.0, urgency))
-                self.avoidance_angle = closest_side * strength * 90.0
-            else:
-                urgency = 1.0 - (closest_dist / self.obstacle_scan_range)
-                self.avoidance_angle = closest_side * urgency * 90
-            self.avoidance_direction = closest_side
+        if chosen_side is not None:
+            urgency = 1.0 - (closest_dist / self.obstacle_scan_range)
+            strength = 0.25 + 0.75 * max(0.0, min(1.0, urgency))
+            self.avoidance_angle = chosen_side * strength * 90.0
+            self.avoidance_direction = chosen_side
         else:
             self.avoidance_angle *= self.avoidance_decay
             if abs(self.avoidance_angle) < 0.5:
